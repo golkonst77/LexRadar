@@ -8,7 +8,12 @@ import json
 import os
 import re
 import tempfile
-from datetime import date
+import time
+import unicodedata
+from collections import deque
+from datetime import UTC, date, datetime
+from http import HTTPStatus
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -23,6 +28,12 @@ ADDRESS = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?
 
 class Hold(Exception):
     pass
+
+
+class APIError(Hold):
+    def __init__(self, message, temporary):
+        super().__init__(message)
+        self.temporary = temporary
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -40,10 +51,32 @@ class API:
                     key = line.split('=', 1)[1].strip().strip('\"\'')
         if not key:
             raise Hold('ESPO_API_KEY missing')
+        self.failures = deque(maxlen=16)
         self.key = key
         self.opener = build_opener(NoRedirect)
 
     def request(self, method, route, payload=None, *, binary=False):
+        started = time.monotonic()
+        path = route.partition('?')[0]
+        entity, *parts = path.split('/')
+        action = parts[:1] == ['action']
+        record_id = ((payload or {}).get('id') if action else
+                     parts[-1] if entity == 'Attachment' and parts[:1] == ['file'] else
+                     parts[0] if parts else None)
+        status = None
+
+        def failure(exc, message, *, temporary=False, excerpt=None):
+            known_status = HTTPStatus._value2member_map_.get(status)
+            self.failures.append(dict(
+                at=datetime.now(UTC).isoformat(), operation=method, entity=entity,
+                action=path if action else None,
+                id=record_id if isinstance(record_id, str)
+                and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', record_id) else None,
+                http_status=status, exception=type(exc).__name__, technical=temporary,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                response_excerpt=excerpt or (f'{status} {known_status.phrase}' if known_status else None)))
+            return APIError(message, temporary and method in ('GET', 'PUT'))
+
         try:
             if method == 'POST' and route == 'Account' and payload and payload.get('website'):
                 website = payload['website']
@@ -59,36 +92,43 @@ class API:
                               headers={'X-Api-Key': self.key, 'Content-Type': 'application/json'},
                               data=None if payload is None else json.dumps(payload).encode())
             with self.opener.open(request, timeout=15) as response:
+                status = response.getcode()
                 if binary:
                     return response.read(MAX_PDF + 1)
                 result = json.load(response)
                 if route != 'Document/action/getAttachmentList' and not isinstance(result, dict):
                     raise Hold(f'CRM invalid JSON object: {method} {route.split("?")[0]}')
                 return result
-        except Hold:
-            raise
         except HTTPError as exc:
-            detail = ''
-            if exc.code in (400, 403):
-                try:
-                    body = exc.read(8192).decode('utf-8', errors='replace')
-                    body = body.replace(self.key, '[REDACTED]')
-                    # Suppress the whole response if credentials may span multiple lines.
-                    if re.search(r'(?i)token|secret|password|authorization|cookie|api[-_ ]?key', body):
-                        body = '[REDACTED credential-bearing response]'
-                    body = re.sub(r'(?i)bearer\s+\S+', '[REDACTED]', body)
-                    detail = '; response=' + ' '.join(body.split())[:500]
-                except (OSError, ValueError):
-                    detail = '; response unavailable'
-            raise Hold(f'CRM HTTP {exc.code}: {method} {route.split("?")[0]}; inspect CRM before retry' + detail) from None
-        except (URLError, OSError) as exc:
+            status = exc.code
+            excerpt = None
+            try:
+                # Match fixed public phrases and emit the constant, never arbitrary CRM text.
+                body = exc.read(512).strip()
+                for phrase in ('Bad Request', 'Forbidden', 'Not Found', 'Too Many Requests',
+                               'Internal Server Error', 'Bad Gateway', 'Service Unavailable',
+                               'Gateway Timeout'):
+                    if body in (phrase.encode(), json.dumps({'message': phrase}).encode()):
+                        excerpt = phrase
+                        break
+            except (OSError, ValueError, HTTPException, AttributeError):
+                pass
+            finally:
+                exc.close()
+            raise failure(exc, f'CRM HTTP {status}: {method} {path}; inspect CRM before retry',
+                          temporary=status in (408, 429) or 500 <= status < 600,
+                          excerpt=excerpt) from None
+        except (URLError, OSError, HTTPException) as exc:
             reason = exc.reason if isinstance(exc, URLError) else exc
             detail = type(reason).__name__
             if isinstance(reason, OSError) and reason.errno is not None:
                 detail += f' errno={reason.errno}'
-            raise Hold(f'CRM connection failed ({detail}): {method} {route.split("?")[0]}') from None
-        except (ValueError, UnicodeError):
-            raise Hold(f'CRM invalid JSON: {method} {route.split("?")[0]}') from None
+            raise failure(exc, f'CRM connection failed ({detail}): {method} {path}',
+                          temporary=True) from None
+        except (ValueError, UnicodeError) as exc:
+            raise failure(exc, f'CRM invalid JSON: {method} {path}', temporary=True) from None
+        except Hold as exc:
+            raise failure(exc, str(exc), temporary=str(exc).startswith('CRM invalid JSON object')) from None
 
     def get(self, kind, eid):
         if not isinstance(eid, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', eid):
@@ -114,6 +154,16 @@ class API:
                for r in rows):
             raise Hold('CRM search did not respect exact filter')
         return rows
+
+
+def record_api_failures(api, entry):
+    failures = getattr(api, 'failures', None)
+    if failures:
+        entry.setdefault('first_api_failure', failures[0])
+        entry['api_failures'] = (entry.get('api_failures', []) + list(failures))[-16:]
+        failures.clear()
+        return True
+    return False
 
 
 def save(path, value):
@@ -197,14 +247,15 @@ def template_at(api, path):
     return {k: template[k] for k in ('name', 'body', 'isHtml')}
 
 
-def proposal_filename(company_name):
-    if (not isinstance(company_name, str) or not company_name.strip()
-            or any(ord(c) < 32 or c in '/\\' for c in company_name)):
-        raise Hold('Clinic name unsafe for PDF filename')
-    name = 'Коммерческое предложение — ' + company_name + '.pdf'
-    if len(name) > 255:
-        raise Hold('PDF filename too long')
-    return name
+def proposal_filename(company_name, external):
+    prefix = 'Коммерческое предложение — '
+    clean = re.sub(r'[<>:"/\\|?*«»“”„‟]+', ' ', unicodedata.normalize('NFKC', company_name))
+    clean = ''.join(' ' if unicodedata.category(c).startswith('C') else c for c in clean)
+    clean = ' '.join(clean.split()).strip(' .')
+    suffix = ' — ' + hashlib.sha256(external.encode()).hexdigest()[:32] + '.pdf'
+    budget = 255 - len((prefix + suffix).encode())
+    clean = clean.encode()[:budget].decode(errors='ignore').rstrip(' .')
+    return prefix + (clean or 'Организация') + suffix
 
 
 def website_domain(website):
@@ -217,6 +268,8 @@ class Exporter:
     def __init__(self, api, journal, state, definitions):
         self.api, self.journal, self.state = api, journal, state
         self.fields = definitions['Account']['fields']
+        self.created = set()
+        self.pdf_verified = False
 
     def contacts(self, row, account):
         patch = {}
@@ -264,7 +317,7 @@ class Exporter:
             if saved:
                 if not saved.get('id'):
                     raise Hold('Uncertain Attachment POST; reconcile before retry')
-                return saved['id']
+                return {'id': saved['id']}
             steps[step] = {'pending': True}
             save(self.journal, self.state)
             response = self.api.request('POST', kind, payload)
@@ -273,7 +326,7 @@ class Exporter:
                 raise Hold('Invalid uploaded Attachment ID; reconcile before retry')
             steps[step]['id'] = eid
             save(self.journal, self.state)
-            return eid
+            return {'id': eid}
         if saved and saved.get('id'):
             record = self.api.get(kind, saved['id'])
         else:
@@ -294,6 +347,7 @@ class Exporter:
                 try:
                     response = self.api.request('POST', kind, payload)
                     eid = response['id']
+                    self.created.add(kind)
                     steps[step]['id'] = eid
                     save(self.journal, self.state)
                     record = self.api.get(kind, eid)
@@ -312,9 +366,9 @@ class Exporter:
                 raise Hold('CRM verification mismatch: ' + step + '/' + key)
         steps[step] = {'id': record['id']}
         save(self.journal, self.state)
-        return record['id']
+        return record
 
-    def export(self, row, data, sha, template):
+    def export(self, row, data, sha, template, *, account_record=None):
         if len(template['name'].replace('{company_name}', row.get('brand_name') or row['company_name'])) > 179:
             raise Hold('Personalized subject too long')
         external = row['id']
@@ -333,13 +387,24 @@ class Exporter:
         if entry.get('presentation_name', display_name) != display_name:
             raise Hold('Clinic display name changed')
         entry['presentation_name'] = display_name
-        pdf_filename = (proposal_filename(display_name) if entry.get('presentation_version') == 2
-                        else None)
+        pdf_filename = None
+        if entry.get('presentation_version') == 2:
+            steps = entry['steps']
+            if 'pdf_filename' not in entry:
+                # Earlier exports used the literal name once a PDF or Email write began.
+                entry['pdf_filename'] = (
+                    'Коммерческое предложение — ' + display_name + '.pdf'
+                    if {'document_file', 'document', 'email', 'email_attachment'} & steps.keys()
+                    else proposal_filename(display_name, external))
+                save(self.journal, self.state)
+            pdf_filename = entry['pdf_filename']
         entry.setdefault('publish_date', date.today().isoformat())
         marker = 'LexRadar-' + hashlib.sha256((external + ':' + sha).encode()).hexdigest()
         account_id = entry.get('account_id')
         if account_id:
-            account = self.api.get('Account', account_id)
+            account = account_record if account_record is not None else self.api.get('Account', account_id)
+            if account.get('id') != account_id:
+                raise Hold('Account binding changed')
             if (website_domain(account.get('website'))
                     != website_domain(entry.get('account_website', row['website']))
                     or account.get('name') != row['company_name']):
@@ -361,12 +426,12 @@ class Exporter:
                 account_id = account['id']
                 entry['account_website'] = account['website']
             else:
-                account_id = self.ensure(entry, 'account', 'Account',
-                                         {'name': row['company_name'], 'website': row['website'],
-                                          'description': marker, **self.contacts(row, {})}, 'description')
+                account = self.ensure(entry, 'account', 'Account',
+                                      {'name': row['company_name'], 'website': row['website'],
+                                       'description': marker, **self.contacts(row, {})}, 'description')
+                account_id = account['id']
             entry['account_id'] = account_id
             save(self.journal, self.state)
-        account = self.api.get('Account', account_id)
         patch = self.contacts(row, account)
         if patch:
             self.api.request('PUT', 'Account/' + account_id, patch)
@@ -377,8 +442,8 @@ class Exporter:
         # Email attachments are obtained from Document/action/getAttachmentList below.
         adopted = row.get('existing_document_id')
         if adopted:
-            document = self.api.get('Document', adopted)['id']
-            document_file = self.api.get('Document', document).get('fileId')
+            document_record = self.api.get('Document', adopted)
+            document_file = document_record.get('fileId')
         else:
             existing = self.api.request('GET', 'Account/' + account_id + '/documents')
             if not isinstance(existing.get('list'), list) or existing.get('total', len(existing['list'])) > len(existing['list']):
@@ -389,11 +454,11 @@ class Exporter:
             document_file = self.ensure(entry, 'document_file', 'Attachment',
                                         {'name': pdf_filename or marker + '-document.pdf', 'type': 'application/pdf',
                                          'role': 'Attachment', 'relatedType': 'Document',
-                                         'field': 'file', 'file': encoded})
-            document = self.ensure(entry, 'document', 'Document',
-                                   {'name': marker, 'fileId': document_file,
-                                    'publishDate': entry['publish_date'], 'accountsIds': [account_id]})
-        document_record = self.api.get('Document', document)
+                                         'field': 'file', 'file': encoded})['id']
+            document_record = self.ensure(entry, 'document', 'Document',
+                                          {'name': marker, 'fileId': document_file,
+                                           'publishDate': entry['publish_date'], 'accountsIds': [account_id]})
+        document = document_record['id']
         if document_record.get('fileId') != document_file or not document_record.get('fileName'):
             raise Hold('Document PDF ID/name unavailable or changed')
         pdf_name = document_record['fileName']
@@ -406,6 +471,7 @@ class Exporter:
             raise Hold('Document Account relation not verified')
         if hashlib.sha256(self.api.file(document_file)).hexdigest() != sha:
             raise Hold('Uploaded PDF SHA-256 mismatch')
+        self.pdf_verified = True
         if not row.get('email') or row.get('recipient_verified') not in (True, 'true'):
             return {'account_id': account_id, 'document_id': document,
                     'status': 'DOCUMENT_VERIFIED_NO_DRAFT',
@@ -415,8 +481,8 @@ class Exporter:
                     + ('' if entry.get('presentation_version') == 2 else ' [' + marker + ']'),
                     'status': 'Draft', 'to': row['email'], 'from': SENDER,
                     'parentType': 'Account', 'parentId': account_id}
-        email = self.ensure(entry, 'email', 'Email', expected)
-        result = self.api.get('Email', email)
+        result = self.ensure(entry, 'email', 'Email', expected)
+        email = result['id']
         self.verify_email(result, expected)
         names = result.get('attachmentsNames') or {}
         if not isinstance(names, dict) or not pdf_name:
@@ -515,16 +581,16 @@ class Exporter:
             raise Hold('Commercial PDF content refresh required: rename-only refresh cannot replace PDF bytes; '
                        'regenerate PDF and reconcile Document/Email file IDs and SHA-256 before applying')
         clinic = entry.get('presentation_name') or binding['company_name']
-        filename = proposal_filename(clinic)
+        update = entry.get('presentation_update')
+        filename = update['filename'] if update else proposal_filename(clinic, external)
         target = {**template, 'name': template['name'].replace('{company_name}', clinic)}
         if len(target['name']) > 179:
             raise Hold('Personalized subject too long')
         marker = 'LexRadar-' + hashlib.sha256((external + ':' + entry['sha256']).encode()).hexdigest()
         old = {**entry['template'], 'name': entry['template']['name'].replace('{company_name}', clinic)
                + ('' if entry.get('presentation_version') == 2 else ' [' + marker + ']')}
-        update = entry.get('presentation_update')
         if update:
-            if update['target'] != target or update['filename'] != filename:
+            if update['target'] != target:
                 raise Hold('Presentation update target changed')
             old = update['old_email']
         else:
@@ -586,7 +652,7 @@ class Exporter:
                 raise Hold('PDF SHA-256 mismatch after rename')
         action['name'] = filename
         action['source_name'] = filename
-        entry.update(template=template, presentation_version=2, presentation_name=clinic)
+        entry.update(template=template, presentation_version=2, presentation_name=clinic, pdf_filename=filename)
         update['completed'] = True
         save(self.journal, self.state)
         return {'status': 'DRAFT_VERIFIED', 'email_id': email_id, 'document_id': document_id,
@@ -666,6 +732,9 @@ def run(rows, root, journal, *, api=None, confirm=False, template_path=None):
         template = None
         for row in rows:
             result = {'id': row.get('id') if isinstance(row, dict) else None}
+            failures = getattr(api, 'failures', None)
+            if failures:
+                failures.clear()
             try:
                 data, sha = validate(row, root)
                 result['sha256'] = sha
@@ -687,6 +756,10 @@ def run(rows, root, journal, *, api=None, confirm=False, template_path=None):
                 result.update(status='HOLD', reason=str(exc))
             except Exception:
                 result.update(status='HOLD', reason='Local/API failure; inspect journal before retry')
+            if confirm and getattr(api, 'failures', None):
+                entry = state.setdefault(row['id'], {'sha256': sha, 'steps': {}})
+                if record_api_failures(api, entry):
+                    save(journal, state)
             results.append(result)
     return results
 

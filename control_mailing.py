@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import importlib
 import json
+import sqlite3
 import threading
 from collections import Counter
 from contextlib import contextmanager
@@ -18,6 +19,8 @@ LEGACY = Path('/home/golkonst/lexradar-mailer')
 JOURNAL = Path.home() / '.local/state/lexradar/crm-prepare.json'
 MOSCOW = ZoneInfo('Europe/Moscow')
 UTC = timezone.utc
+UNKNOWN_PUT = 'Неизвестный исход PUT при назначении sendAt'
+RECOVERY_INTERVAL = timedelta(minutes=15)
 SETTINGS_PATH = Path(__file__).resolve().parent / '.control-center-state/mailing-settings.json'
 
 
@@ -107,9 +110,10 @@ class Mailing:
         self.error = ''
 
     @contextmanager
-    def locked(self):
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (self.directory / 'mailing.lock').open('a') as lock:
+    def locked(self, read_only=False):
+        if not read_only:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (self.directory / 'mailing.lock').open('r' if read_only else 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = json.loads(self.path.read_text()) if self.path.exists() else {}
             if not isinstance(state, dict):
@@ -137,6 +141,22 @@ class Mailing:
                     row['mailing_enabled'] = choices[row['source_id']] is True
             espo.save(self.path, state)
 
+    def send_authorized(self, eid, account_id, email):
+        if not account_id or not email:
+            return False
+        try:
+            permissions = json.loads((self.directory / 'mailing-permissions.json').read_text())
+        except (OSError, ValueError):
+            return False
+        permission = permissions.get(eid) if isinstance(permissions, dict) else None
+        return (isinstance(permission, dict)
+                and permission.get('advertising_send_authorized') is True
+                and permission.get('account_id') == account_id
+                and isinstance(permission.get('email'), str)
+                and permission['email'].strip().casefold() == email.casefold()
+                and isinstance(permission.get('evidence_source'), str)
+                and bool(permission['evidence_source'].strip()))
+
     def add(self, state, result, row):
         if result.get('status') != 'DRAFT_VERIFIED' or not result.get('email_id'):
             return
@@ -154,12 +174,18 @@ class Mailing:
             return
         if not all(isinstance(result.get(k), str) and espo.re.fullmatch(r'[A-Za-z0-9_-]+', result[k]) for k in ('account_id', 'document_id', 'email_id')):
             raise ValueError('Нет подтверждённых Account/Document')
-        record = dict(id=eid, source_id=row.get('id'), mailing_enabled=included, name=row.get('company_name', ''), email=row.get('email', '').lower(),
+        email = row.get('email', '').lower()
+        resumed = result.get('transfer_resumed') is True
+        if resumed and not self.send_authorized(eid, result['account_id'], email):
+            return
+        record = dict(id=eid, source_id=row.get('id'), mailing_enabled=included, name=row.get('company_name', ''), email=email,
                       account_id=result['account_id'], document_id=result['document_id'],
                       recipient_verified=row.get('recipient_verified') is True,
                       pdf_sha256=row.get('pdf_sha256', ''), observed_draft=False, status='QUEUED',
                       reason='', slot=None)
         if eid not in state:
+            if resumed:
+                record['transfer_resumed'] = True
             state[eid] = record
         elif any(state[eid].get(k) != record[k] for k in ('account_id', 'document_id', 'email')):
             state[eid].update(status='HOLD', reason='Изменена привязка очереди', binding_hold=True)
@@ -185,18 +211,20 @@ class Mailing:
                     email=binding.get('email', ''), recipient_verified=bool(entry.get('draft_contact')),
                     pdf_sha256=draft.get('sha256', '')))
 
-    def deal(self, api, row, stages, deals):
+    def deal(self, api, row, stages, deals, verify_only=False):
         if row.get('opportunity_id'):
             deal = api.get('Opportunity', row['opportunity_id'])
             if deal.get('accountId') != row['account_id'] or not deal.get('name', '').startswith('LexRadar ·'):
                 raise ValueError('Изменена привязка сделки')
             if deal.get('stage') not in (stages.PREPARED, stages.SENT):
                 raise ValueError('Сделка вручную переведена на другую стадию')
-            if row['status'] == 'SENT' and deal.get('stage') == stages.PREPARED:
+            if not verify_only and row['status'] == 'SENT' and deal.get('stage') == stages.PREPARED:
                 api.request('PUT', 'Opportunity/' + deal['id'], {'stage': stages.SENT})
                 if api.get('Opportunity', deal['id']).get('stage') != stages.SENT:
                     raise ValueError('Стадия сделки не подтверждена')
             return
+        if verify_only:
+            raise ValueError('Не подтверждена прежняя сделка')
         marker = 'LexRadar queue Email/' + row['id']
         matches = [d for d in deals if d.get('description') == marker and d.get('accountId') == row['account_id']]
         if len(matches) == 1:
@@ -216,52 +244,105 @@ class Mailing:
         deals.append(created)
         self.deal(api, row, stages, deals)
 
-    def cycle(self, api=None, apply=True):
+    def cycle(self, api=None, apply=True, recovery=False, confirmation=None):
         mailer, stages = legacy_modules()
-        with self.locked() as state:
+        with self.locked(read_only=recovery and not apply) as state:
             self.state = state
             archive_path = self.path.with_name('mailing-archive.json')
             archived = set(json.loads(archive_path.read_text())) if archive_path.exists() else set()
-            self.recover(state)
-            for eid in archived:
-                state.pop(eid, None)
+            if not recovery:
+                self.recover(state)
+                for eid in archived:
+                    state.pop(eid, None)
             old = {r['id']: r for r in json.loads((self.legacy / 'batch.json').read_text())}
             old_relations = json.loads((self.legacy / 'deals-state.json').read_text())
-            for eid, item in old.items():
-                if eid in archived:
-                    continue
-                state.setdefault(eid, dict(id=eid, name=item.get('name', ''), email='',
-                                          status='HOLD', reason='Состояние CRM ещё не подтверждено', slot=None))
-            espo.save(self.path, state)
+            candidates = {
+                eid for eid, row in state.items()
+                if eid not in old and eid not in old_relations and eid not in archived
+                and row.get('schedule_intent') and row.get('status') in ('HOLD', 'QUEUED')
+                and (row.get('schedule_retry_at') or not (row.get('slot') or row.get('dateSent')))
+            }
+            if recovery:
+                token = hashlib.sha256(json.dumps(sorted(candidates)).encode()).hexdigest()
+                if apply and confirmation != token:
+                    raise ValueError('Состав партии изменился; повторите предпросмотр')
+                if not candidates:
+                    return token, {}
+            else:
+                for eid, item in old.items():
+                    if eid in archived:
+                        continue
+                    state.setdefault(eid, dict(id=eid, name=item.get('name', ''), email='',
+                                              status='HOLD', reason='Состояние CRM ещё не подтверждено', slot=None))
+                espo.save(self.path, state)
             api = api or espo.API()
             config = mailer.config_at(self.legacy)
+            results = {}
             # Share the existing mailer's lock, without writing its files.
             with (self.legacy / '.mailer.lock').open('r') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 emails = all_rows(api, 'Email')
-                items = {e['id']: api.get('Email', e['id']) for e in emails
-                         if e['id'] in state}
-                missing = {}
-                for eid in state.keys() - items.keys():
-                    try:
-                        items[eid] = api.get('Email', eid)
-                        emails.append(items[eid])
-                    except Exception:
-                        missing[eid] = 'Письмо отсутствует или недоступно в CRM: GET Email/' + eid + ' не подтвердил запись; требуется сверка'
-                used = [mailer.utc(e['sendAt']) for e in emails if e.get('sendAt')]
-                deals = all_rows(api, 'Opportunity') if apply else []
-                if apply and any(eid not in old and eid not in old_relations for eid in state):
+                listed = {e['id']: e for e in emails}
+                deals = all_rows(api, 'Opportunity') if apply and not recovery else []
+                if (apply or recovery) and any(eid not in old and eid not in old_relations for eid in state):
                     options = api.request('GET', 'Metadata').get('entityDefs', {}).get('Opportunity', {}).get('fields', {}).get('stage', {}).get('options', [])
                     if stages.PREPARED not in options or stages.SENT not in options:
                         raise ValueError('Стадии сделки не подтверждены Metadata')
-                counts = Counter(mailer.address(e) for e in items.values() if e.get('status') in ('Draft', 'Sent'))
+                targets = candidates if recovery else state.keys()
+                selection = self.directory / 'mailing-selection.json'
+                choices = json.loads(selection.read_text()) if selection.exists() else {}
+                if not isinstance(choices, dict):
+                    raise ValueError('Повреждён выбор рассылки')
+                items = {}
+                deferred = set()
                 for eid, row in state.items():
+                    if eid not in targets:
+                        continue
+                    retry_at = row.get('schedule_retry_at')
+                    if eid in candidates and not recovery and not retry_at:
+                        deferred.add(eid)
+                        continue
+                    if eid in candidates and retry_at and datetime.now(UTC) < mailer.utc(retry_at):
+                        deferred.add(eid)
+                        results[eid] = ('HOLD', 'Ещё не наступил срок повторной сверки')
+                        continue
+                    if eid in candidates and apply and (retry_at or recovery):
+                        row['schedule_retry_at'] = mailer.stamp(datetime.now(UTC) + RECOVERY_INTERVAL)
+                        espo.save(self.path, state)
                     try:
-                        if eid in missing:
-                            row.update(status='HOLD', reason=missing[eid],
-                                       checked_at=mailer.stamp(datetime.now(UTC)))
+                        items[eid] = api.get('Email', eid)
+                    except Exception:
+                        continue
+                counts = Counter()
+                for eid, row in state.items():
+                    email = items.get(eid, listed.get(eid, {}))
+                    if email.get('status') in ('Draft', 'Sent'):
+                        counts[mailer.address(email) or row.get('email', '')] += 1
+                    elif eid not in items and row.get('email'):
+                        # An unreadable queue member may still block another letter.
+                        counts[row['email']] += 1
+                for eid, row in state.items():
+                    if eid not in targets or eid in deferred:
+                        continue
+                    recovering = eid in candidates and (recovery or row.get('schedule_retry_at'))
+                    try:
+                        if eid not in items:
+                            row.update(status='HOLD', reason=UNKNOWN_PUT if eid in candidates else
+                                       'Письмо отсутствует или недоступно в CRM; требуется сверка')
                             continue
                         email = items[eid]
+                        if (row.get('schedule_intent') and eid not in candidates
+                                and email.get('status') == 'Draft' and not email.get('sendAt')):
+                            row.update(status='HOLD', checked_at=mailer.stamp(datetime.now(UTC)),
+                                       reason='Ранее подтверждённое назначение исчезло; требуется ручная сверка')
+                            continue
+                        if recovering and email.get('status') == 'Draft':
+                            if row.get('id') != eid or email.get('accountId') not in (None, '', row['account_id']):
+                                raise ValueError('Изменена привязка Email/Account')
+                            if email.get('dateSent') not in (None, '') or 'dateSent' not in email or 'sendAt' not in email:
+                                raise ValueError('CRM не подтвердила состояние Draft')
+                            if email['sendAt'] not in (None, ''):
+                                mailer.utc(email['sendAt'])
                         row.update(email=mailer.address(email) if eid in old else row['email'],
                                    slot=email.get('sendAt'), checked_at=mailer.stamp(datetime.now(UTC)))
                         row['status'] = ('SENT' if email.get('status') == 'Sent' else
@@ -286,24 +367,39 @@ class Mailing:
                             raise ValueError('Изменён Account/получатель')
                         if email.get('status') not in ('Draft', 'Sent'):
                             raise ValueError('Неожиданный статус Email')
-                        if row.get('mailing_enabled') is False and row['status'] not in ('SENT', 'SCHEDULED'):
-                            row.update(status='EXCLUDED', reason='Оператор исключил из автоматической рассылки')
+                        included = choices.get(row.get('source_id'), row.get('mailing_enabled', True))
+                        if included is not True and row['status'] not in ('SENT', 'SCHEDULED'):
+                            row.update(status='HOLD' if recovering else 'EXCLUDED',
+                                       reason='Оператор исключил из автоматической рассылки')
                             continue
-                        if apply:
-                            self.deal(api, row, stages, deals)
                         if row['status'] in ('SENT', 'SCHEDULED'):
+                            row.pop('schedule_retry_at', None)
+                            if row['status'] == 'SCHEDULED' and row.get('schedule_intent'):
+                                row['schedule_intent'] = row['slot']
+                            if apply and not recovery:
+                                self.deal(api, row, stages, deals)
                             continue
-                        if row.get('schedule_intent'):
-                            raise ValueError('Неизвестный исход PUT; требуется сверка, повтор запрещён')
+                        if row.get('schedule_intent') and not recovering:
+                            raise ValueError(UNKNOWN_PUT)
+                        if email.get('dateSent') or 'dateSent' not in email or 'sendAt' not in email:
+                            raise ValueError('CRM не подтвердила Draft без dateSent и sendAt')
+                        if row.get('transfer_resumed') and not self.send_authorized(eid, row['account_id'], row['email']):
+                            row.update(status='HOLD' if recovering else 'WAITING_APPROVAL',
+                                       reason='Требуется подтверждённое разрешение на отправку')
+                            continue
+                        if apply or recovering:
+                            self.deal(api, row, stages, deals, verify_only=bool(recovering))
                         if not row.get('recipient_verified'):
                             raise ValueError('Адресат не подтверждён')
                         validation, reason = mailer.validate(email, {}, config)
                         if validation != 'READY' or counts[row['email']] > 1:
                             raise ValueError(reason if validation != 'READY' else 'Повтор адресата в очереди')
-                        if not apply:
+                        if not apply and not recovery:
                             continue
                         if not config['enabled'] or config['dry_run']:
                             row['reason'] = 'Планирование приостановлено настройками mailer'
+                            if recovering:
+                                row['status'] = 'HOLD'
                             continue
                         document = api.get('Document', row['document_id'])
                         files = email.get('attachmentsIds') or []
@@ -314,32 +410,50 @@ class Mailing:
                         if api.get('Account', row['account_id']).get('deleted'):
                             raise ValueError('Account удалён')
                         used = [mailer.utc(e['sendAt']) for e in mailer.API.scheduled(api)]
-                        used.extend(mailer.utc(r['schedule_intent']) for r in state.values() if r.get('schedule_intent'))
+                        used.extend(mailer.utc(r['schedule_intent']) for other, r in state.items()
+                                    if other != eid and r.get('schedule_intent'))
                         slot = next_slot(datetime.now(UTC), used, self.directory / 'mailing-settings.json')
                         current_config = mailer.config_at(self.legacy)
                         if not current_config['enabled'] or current_config['dry_run']:
                             raise ValueError('Настройки изменились')
                         if api.get('Email', eid) != email:
                             raise ValueError('Email изменён перед планированием')
-                        row['schedule_intent'] = slot
+                        if not apply:
+                            row.update(status='READY', reason='Можно назначить слот по штатному графику')
+                            continue
+                        row.update(schedule_intent=slot, status='HOLD', reason=UNKNOWN_PUT,
+                                   schedule_retry_at=mailer.stamp(datetime.now(UTC) + RECOVERY_INTERVAL))
                         espo.save(self.path, state)
-                        api.request('PUT', 'Email/' + eid, {'sendAt': slot})
-                        check = api.get('Email', eid)
-                        if check.get('sendAt') != slot or check.get('status') not in ('Draft', 'Sent'):
-                            raise ValueError('Планирование не подтверждено')
-                        row.update(status='SENT' if check['status'] == 'Sent' else 'SCHEDULED', slot=slot)
-                        if row['status'] == 'SENT':
-                            row['dateSent'] = check.get('dateSent')
-                        used.append(mailer.utc(slot))
+                        try:
+                            api.request('PUT', 'Email/' + eid, {'sendAt': slot})
+                            check = api.get('Email', eid)
+                            if check.get('status') == 'Sent':
+                                row.update(status='SENT', slot=check.get('sendAt'), dateSent=check.get('dateSent'))
+                            elif (check.get('status') == 'Draft' and check.get('sendAt')
+                                  and 'dateSent' in check and check['dateSent'] in (None, '')):
+                                mailer.utc(check['sendAt'])
+                                row.update(status='SCHEDULED', slot=check['sendAt'], schedule_intent=check['sendAt'])
+                            else:
+                                continue
+                        except Exception:
+                            continue
+                        row.pop('schedule_retry_at', None)
+                        row['reason'] = ''
                     except ValueError as exc:
                         row.update(status=row['status'] if row['status'] in ('SENT', 'SCHEDULED') else 'HOLD', reason=str(exc))
                     except Exception:
-                        row.update(status=row['status'] if row['status'] in ('SENT', 'SCHEDULED') else 'HOLD', reason='Проверка CRM/журнала не пройдена; требуется сверка')
+                        row.update(status=row['status'] if row['status'] in ('SENT', 'SCHEDULED') else 'HOLD',
+                                   reason=UNKNOWN_PUT if recovering else 'Проверка CRM/журнала не пройдена; требуется сверка')
                     finally:
-                        espo.save(self.path, state)
+                        if recovery:
+                            results[eid] = (row['status'], row['reason'])
+                        if apply or not recovery:
+                            espo.save(self.path, state)
+                if recovery:
+                    return token, results
             self.error = ''
 
-    def start(self):
+    def start(self, *, resume_transfers=None):
         def work():
             while not self.stop.is_set():
                 self.wake.clear()
@@ -347,6 +461,11 @@ class Mailing:
                     self.cycle()
                 except Exception:
                     self.error = 'Сверка CRM не завершена; показаны последние сохранённые данные. Планирование заблокировано.'
+                if resume_transfers:
+                    try:
+                        resume_transfers()
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+                        pass
                 self.wake.wait(60)
         self.thread = threading.Thread(target=work, name='lexradar-mailing', daemon=True)
         self.thread.start()
@@ -489,18 +608,37 @@ class Mailing:
 
 
 if __name__ == '__main__':
-    # GET-only check uses a disposable journal; it cannot schedule or create deals.
-    import tempfile
-    import shutil
-    with tempfile.TemporaryDirectory(prefix='lexradar-mailing-check-') as temporary:
-        current = Path(__file__).resolve().parent / '.control-center-state/mailing.json'
-        if current.exists():
-            shutil.copy2(current, Path(temporary) / 'mailing.json')
-        queue = Mailing(temporary)
+    import argparse
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--preview-recovery', action='store_true')
+    mode.add_argument('--apply-recovery', metavar='PREVIEW_TOKEN')
+    args = parser.parse_args()
+    current = SETTINGS_PATH.parent
+    if args.preview_recovery or args.apply_recovery is not None:
         try:
-            queue.cycle(apply=False)
-            state = json.loads(queue.path.read_text())
-            print('GET-only:', dict(Counter(r['status'] for r in state.values())))
-        except Exception:
-            print('HOLD: GET-проверка CRM не завершена; рабочие журналы и CRM не изменены')
-            raise SystemExit(1)
+            token, results = Mailing(current).cycle(apply=not args.preview_recovery,
+                                                     recovery=True, confirmation=args.apply_recovery)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else 'Проверьте доступность CRM и блокировки очереди'
+            parser.exit(1, f'Сверка не завершена. {detail}\n')
+        for eid, (status, reason) in sorted(results.items()):
+            print(eid, status, reason)
+        print('Всего', len(results), dict(Counter(status for status, _ in results.values())))
+        if args.preview_recovery and results:
+            print('Токен подтверждения', token)
+    else:
+        # GET-only check uses a disposable journal.
+        import tempfile
+        import shutil
+        with tempfile.TemporaryDirectory(prefix='lexradar-mailing-check-') as temporary:
+            if (current / 'mailing.json').exists():
+                shutil.copy2(current / 'mailing.json', Path(temporary) / 'mailing.json')
+            queue = Mailing(temporary)
+            try:
+                queue.cycle(apply=False)
+                state = json.loads(queue.path.read_text())
+                print('GET-only:', dict(Counter(r['status'] for r in state.values())))
+            except Exception:
+                print('HOLD: GET-проверка CRM не завершена; рабочие журналы и CRM не изменены')
+                raise SystemExit(1)

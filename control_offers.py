@@ -25,7 +25,6 @@ def publish(jobs, job, *, legacy=False):
     if host != params['domain']:
         raise ValueError('Job domain mismatch')
     base = directory(job['id'])
-    saved = observation(jobs.state_dir, job, host)
     try:
         review = json.loads(read_file(jobs.state_dir, base / 'review.json', 1_000_000))
     except (OSError, ValueError):
@@ -35,6 +34,7 @@ def publish(jobs, job, *, legacy=False):
     binding = review.get('control_center', {})
     if not isinstance(binding, dict) or binding and (binding.get('job_id') != job['id'] or binding.get('domain') != host):
         return
+    saved = observation(jobs.state_dir, job, host)
     if binding and review.get('qualification') == 'READY' and saved['qualification'] != 'READY':
         return
     review.setdefault('engine_qualification', review.get('qualification'))
@@ -48,6 +48,26 @@ def publish(jobs, job, *, legacy=False):
         hashes = {ext: hashlib.sha256(read_file(jobs.state_dir, base / ('proposal.' + ext), 8_000_000)).hexdigest()
                   for ext in ('pdf', 'html')}
         review['control_center']['hashes'] = hashes
+        snapshot = binding.get('crm_readiness')
+        if binding.get('hashes') == hashes and isinstance(snapshot, dict) and snapshot.get('identity'):
+            review['control_center']['crm_readiness'] = binding['crm_readiness']
+            if 'contact_observation' in binding:
+                review['control_center']['contact_observation'] = binding['contact_observation']
+        elif params.get('name'):
+            from src.lexradar import crm_prepare as crm
+            row = dict(id='web-account-' + (params.get('lead_id') or job['id']),
+                       website=params['url'], company_name=params['name'],
+                       pdf_path=str(base / 'proposal.pdf'), pdf_sha256=hashes['pdf'],
+                       dossier=str(base / 'dossier'), letter_text=crm.WEB_LETTER)
+            try:
+                read_file(jobs.state_dir, base / 'dossier/collection.json', 8_000_000, prefix=1)
+                snapshot = crm.readiness(row, jobs.state_dir.resolve())
+                review['control_center']['crm_readiness'] = snapshot
+                if snapshot.get('identity'):
+                    review['control_center']['contact_observation'] = {
+                        k: saved[k] for k in ('contacts', 'warning')}
+            except (crm.espo.Hold, OSError, ValueError):
+                pass
     # A complete review is durable before the single SQLite pointer is switched.
     path = jobs.state_dir / base / 'review.json'
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
@@ -84,6 +104,58 @@ def publish(jobs, job, *, legacy=False):
 def current_offers(jobs):
     with jobs.lock:
         return {r['domain']: dict(r) for r in jobs.db.execute('SELECT * FROM current_offers')}
+
+
+def current_offer(jobs, host):
+    with jobs.lock:
+        return jobs.db.execute('SELECT * FROM current_offers WHERE domain=?', (host,)).fetchone()
+
+
+def repass_skip_reason(jobs, params):
+    """Check local references only, including incomplete transfers."""
+    host = params['domain']
+    if current_offer(jobs, host):
+        return 'У домена уже есть актуальное КП'
+    sources = set(params['repass_sources'])
+    lead_ids = {params['lead_id']}
+    for source in sources:
+        previous = jobs.get(source)
+        if previous:
+            lead_ids.add(json.loads(previous['params']).get('lead_id'))
+    crm_ids = {'web-account-' + lead for lead in lead_ids if lead}
+    journal_dir = Path.home() / '.local/state/lexradar'
+    try:
+        for name in ('crm-prepare.json', 'espo-export.json'):
+            path = journal_dir / name
+            if name == 'espo-export.json' and not path.exists():
+                continue
+            with path.with_suffix('.lock').open('r') as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                state = json.loads(read_file(journal_dir, name, 16_000_000))
+            if not isinstance(state, dict) or any(not isinstance(entry, dict) for entry in state.values()):
+                raise ValueError('Invalid CRM journal')
+            if any(key.removesuffix(':draft') in crm_ids for key in state):
+                return 'По организации есть запись в журнале CRM'
+            pending = list(state.values())
+            while pending:
+                value = pending.pop()
+                if isinstance(value, dict):
+                    pending.extend(value.values())
+                elif isinstance(value, list):
+                    pending.extend(value)
+                elif isinstance(value, str):
+                    if value == host or (('/proposal.' in value or '/analysis/' in value)
+                                         and not sources.isdisjoint(Path(value).parts)):
+                        return 'По домену или прежнему КП есть запись в журнале CRM'
+                    if value.startswith(('https://', 'http://')):
+                        try:
+                            if target(value)[1] == host:
+                                return 'По домену есть запись в журнале CRM'
+                        except ValueError:
+                            continue
+    except (OSError, ValueError, RecursionError):
+        return 'Локальная история CRM недоступна для проверки'
+    return ''
 
 
 def cleanup(jobs):
@@ -148,7 +220,7 @@ def verified(jobs, offer):
         params = json.loads(job['params'])
         if params.get('domain') != host or target(params.get('url'))[1] != host:
             return False
-        if observation(jobs.state_dir, job, host)['qualification'] != 'READY':
+        if observation(jobs.state_dir, job, host, read_dossier=False)['qualification'] != 'READY':
             return False
         base = directory(job['id'])
         hashes = json.loads(offer['hashes'])

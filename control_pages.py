@@ -103,8 +103,10 @@ class Pages:
         row = rows[0] if rows else None
         if not row:
             return ('<span class="qualification">Не анализировался</span>', '') if compact else 'Не запускался для этой записи'
-        from control_enrichment import observation
-        saved = observation(self.server.jobs.state_dir, row, host)
+        saved = getattr(self, 'workflow_observations', {}).get((row['id'], host))
+        if saved is None:
+            from control_enrichment import observation
+            saved = observation(self.server.jobs.state_dir, row, host)
         content = link('/jobs/' + rows[0]['id'], 'Последнее задание: ' + job_status(rows[0]['status']))
         if row['id'] != rows[0]['id']:
             content += '<br>' + link('/jobs/' + row['id'], 'Сохранённый успешный анализ')

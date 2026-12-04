@@ -1,5 +1,6 @@
 """Fixed, unpaid real LexRadar screening; no CRM or synthetic analyzer."""
 import csv
+from collections import deque
 import ipaddress
 import json
 import re
@@ -41,10 +42,26 @@ def target(value):
         raise ValueError('Нет допустимого публичного официального сайта') from None
 
 
+def industry_round_robin(records):
+    """Interleave industries in memory, retaining the old order within each."""
+    groups = {}
+    for record in sorted(records, key=lambda r: (r['name'].casefold(), r['id'])):
+        row = record.get('row', {})
+        industry = (record.get('industry') or row.get('industry')
+                    or row.get('Отрасль') or row.get('отрасль') or '')
+        groups.setdefault(industry.strip().casefold(), deque()).append(record)
+    pending = deque(groups.values())
+    while pending:
+        group = pending.popleft()
+        yield group.popleft()
+        if group:
+            pending.append(group)
+
+
 class AnalysisJobs:
     def analysis_history(self):
         with self.lock:
-            rows = self.db.execute("SELECT * FROM jobs WHERE kind='analysis-site' ORDER BY rowid DESC").fetchall()
+            rows = self.db.execute("SELECT * FROM jobs WHERE kind='analysis-site' AND status!='skipped' ORDER BY rowid DESC").fetchall()
             result = {}
             for row in rows:
                 params = json.loads(row['params'])
@@ -76,7 +93,7 @@ class AnalysisJobs:
                 "SELECT params FROM jobs WHERE kind='analysis-site' AND status='succeeded'")}
             succeeded = {key[1] for key, row in self.analysis_history().items() if row['status'] == 'succeeded'} if retry_errors else set()
             sites, skipped, seen = [], [], set()
-            for record in sorted(records, key=lambda r: (r['name'].casefold(), r['id'])):
+            for record in industry_round_robin(records):
                 if identifiers is not None and record['id'] not in identifiers:
                     continue
                 try:
@@ -108,6 +125,41 @@ class AnalysisJobs:
             self.previews[token] = preview
             return token, preview
 
+    def submit_repass(self, records, categories):
+        from control_enrichment import observation
+
+        with self.lock:
+            attempts = {}
+            for (_, host, _), job in self.analysis_history().items():
+                attempts.setdefault(host, []).append(job)
+            sites, seen = [], set()
+            for lead in records:
+                try:
+                    url, host = target(next(iter(lead['websites']), ''))
+                except ValueError:
+                    continue
+                history = attempts.get(host)
+                if host in seen or not history:
+                    continue
+                seen.add(host)
+                latest = history[0]
+                saved = observation(self.state_dir, latest, host, read_dossier=False)
+                category = saved['qualification'] or ('HOLD' if latest['status'] == 'succeeded' else '')
+                if category == 'HOLD' and saved.get('engine_qualification') == 'REJECT':
+                    category = 'REJECT'
+                if category in categories:
+                    sites.append(dict(name=lead['name'], lead_id=lead['id'], url=url, domain=host,
+                                      repass_sources=[job['id'] for job in history]))
+            if not sites:
+                raise ValueError('Нет организаций в выбранных категориях')
+            token = secrets.token_urlsafe(32)
+            self.previews[token] = dict(id=uuid.uuid4().hex, time=time.monotonic(), analysis=True,
+                                        repass=True, params=dict(sites=sites, skipped=[], repass=True))
+            try:
+                return self.submit_analysis(token)
+            finally:
+                self.previews.pop(token, None)
+
     def submit_analysis(self, token):
         from control_jobs import now
         with self.lock:
@@ -115,21 +167,26 @@ class AnalysisJobs:
             if not preview or not preview.get('analysis') or time.monotonic() - preview['time'] >= 900:
                 raise ValueError('Предпросмотр истёк или уже использован')
             sites = preview['params']['sites']
-            if not sites or len(sites) > 200:
+            repass = preview.get('repass', False)
+            if not sites or (not repass and len(sites) > 200):
                 raise ValueError('Нет подходящих сайтов')
             if not PYTHON.is_file() or not (ENGINE / 'src/lexradar/mvp_batch.py').is_file():
                 raise ValueError('LexRadar или его Python недоступен')
             active = {json.loads(r[0])['domain'] for r in self.db.execute(
                 "SELECT params FROM jobs WHERE kind='analysis-site' AND status IN ('pending','queued','running')")}
+            if repass:
+                if self.db.execute("SELECT 1 FROM jobs WHERE kind='analysis-batch' AND status IN ('queued','running') "
+                                   "AND json_extract(params,'$.repass')=1").fetchone():
+                    raise ValueError('Повторная обработка уже поставлена в очередь')
             if any(s['domain'] in active for s in sites):
                 raise ValueError('Домен уже поставлен в очередь; обновите предпросмотр')
             if preview.get('retry_errors'):
                 succeeded = {key[1] for key, row in self.analysis_history().items() if row['status'] == 'succeeded'}
                 if any(s['domain'] in succeeded for s in sites):
                     raise ValueError('Домен уже успешно проанализирован; обновите предпросмотр')
-            if self.stopping.is_set() or self.db.execute('SELECT count(*) FROM jobs').fetchone()[0] + len(sites) + 1 > 1000:
-                raise ValueError('Сервер остановлен или журнал заполнен (1000)')
-            if self.db.execute("SELECT count(*) FROM jobs WHERE status IN ('pending','queued','running')").fetchone()[0] + len(sites) > 200:
+            if self.stopping.is_set():
+                raise ValueError('Сервер останавливается')
+            if not repass and self.db.execute("SELECT count(*) FROM jobs WHERE status IN ('pending','queued','running')").fetchone()[0] + len(sites) > 200:
                 raise ValueError('Очередь заполнена (200 сайтов)')
             parent = preview['id']
             try:
@@ -169,10 +226,17 @@ class AnalysisJobs:
         url, host = target(params['url'])
         if host != params['domain']:
             raise ValueError('Домен изменился')
+        runner = str(Path(__file__).with_name('control_analysis_runner.py').absolute())
+        if 'repass_sources' in params:
+            from control_offers import directory as offer_directory
+
+            sources = [self.state_dir / offer_directory(job) / 'dossier' for job in params['repass_sources']]
+            return [str(PYTHON), '-B', runner, '--repass', url, params['name'],
+                    str(directory / 'analysis'), *map(str, sources)]
         source = directory / 'input.csv'
         with source.open('x', newline='', encoding='utf-8') as stream:
             writer = csv.writer(stream)
             writer.writerow(['url', 'company_name', 'email'])
             writer.writerow([url, params.get('name', ''), ''])
-        return [str(PYTHON), '-B', str(Path(__file__).with_name('control_analysis_runner.py')),
+        return [str(PYTHON), '-B', runner,
                 str(source), str(directory / 'analysis')]
