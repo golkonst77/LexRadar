@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>LexRadar — {{ title }}</title>
+  <style>
+    @page { size: A4; margin: 12mm 16mm; }
+    :root { --red: #a7252c; --muted: #536174; --rule: #cbd5e1; }
+    body { margin: 0; color: #233044; font: 10.5pt/1.32 Arimo, "Liberation Sans", Arial, sans-serif; overflow-wrap: anywhere; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12pt; padding-bottom: 5pt; border-bottom: 1.5pt solid var(--red); }
+    .brand { color: var(--red); font-size: 22.5pt; letter-spacing: -.5pt; }
+    .small { color: var(--muted); font-size: 9pt; }
+    h1 { margin: 8pt 0 3pt; color: #192637; font-size: 24.5pt; line-height: 1.13; }
+    .subtitle { color: var(--muted); font-size: 12pt; }
+    h2 { margin: 0 0 2pt; font-size: 12pt; }
+    p { margin: 2pt 0; }
+    .notice { margin: 6pt 0; padding: 4pt 10pt; border-left: 2.5pt solid var(--red); background: #f7ecec; }
+    article { break-inside: avoid; border-left: 1.3pt solid var(--rule); padding-left: 11pt; margin-top: 7pt; }
+    .impact { color: var(--red); font-size: 17pt; line-height: 1.12; font-weight: bold; margin: 2pt 0; }
+    a { color: #36567a; text-decoration: underline; }
+    .conclusion { break-inside: avoid; margin-top: 7pt; }
+    footer { break-inside: avoid; margin-top: 7pt; border-top: .75pt solid var(--rule); padding-top: 3pt; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong class="brand">LexRadar</strong>
+    <span class="small">Отраслевой обзор · {{ industry }}</span>
+  </header>
+  <main>
+    <h1>{{ title }}</h1>
+    <p class="subtitle">{{ subtitle }}</p>
+    <p class="small">Версия {{ version }} · Актуализация {{ updated }}</p>
+    {% if legal_status == "APPROVED" %}
+    <p class="small">Юридически утверждено · {{ approved_by }} · {{ approved_on }}</p>
+    {% else %}
+    <p class="notice"><strong>HOLD · Юридическое утверждение ожидается</strong><br>Внутренний экземпляр. Для внешней отправки требуется юридическое утверждение.</p>
+    {% endif %}
+    {% for paragraph in preamble %}
+    <p>{{ paragraph }}</p>
+    {% endfor %}
+    {% for case in cases %}
+    <article>
+      <h2>{{ case.title }}</h2>
+      <p class="small">{{ case.reference }}</p>
+      <p class="impact">{{ case.impact }}</p>
+      <p>{{ case.summary }}</p>
+      {% if case.statutory_penalty is defined %}
+      <p class="small">Санкция по закону · {{ case.statutory_penalty }}</p>
+      {% endif %}
+      <p class="small">
+      {% for source in case.sources %}
+        <a href="{{ source.url }}">{{ source.label }}</a>{% if not loop.last %} · {% endif %}
+      {% endfor %}
+      </p>
+    </article>
+    {% endfor %}
+    <section class="conclusion">
+      <h2>Заключение</h2>
+      {% for paragraph in conclusion %}
+      <p>{{ paragraph }}</p>
+      {% endfor %}
+    </section>
+  </main>
+  <footer class="small">LexRadar · {{ industry }} · v{{ version }} · {{ legal_status }}</footer>
+</body>
+</html>
