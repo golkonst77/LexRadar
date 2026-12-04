@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Именное предложение LexRadar</title>
+  <style>
+    @page { size: 210mm 99mm; margin: 0; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    .coupon {
+      position: relative; width: 210mm; height: 99mm;
+      font: 8pt "DejaVu Sans", sans-serif;
+      color: #192638; background: #fff;
+      print-color-adjust: exact;
+      --red: #ab2028; --muted: #53647a; --rule: #ccd5e0;
+    }
+    .line {
+      position: absolute; top: var(--baseline);
+      margin: 0; line-height: 1;
+      transform: translateY(-.846em);
+    }
+    .left { left: 8mm; }
+    .right { right: 8mm; text-align: right; }
+    .muted { color: var(--muted); }
+    .brand { color: var(--red); font-size: 17pt; font-weight: 700; }
+    .rule {
+      position: absolute; top: var(--y); left: 8mm; right: 8mm;
+      height: .65pt; margin: 0; border: 0; background: var(--rule);
+      transform: translateY(-50%);
+    }
+    .brand-rule { background: var(--red); }
+    h1 { font-size: 14pt; }
+    .recipient { right: 8mm; font-size: 9pt; overflow-wrap: anywhere; }
+    .demo {
+      position: absolute; top: 24mm; left: 8mm; right: 8mm; height: 5mm;
+      padding-left: 1.3mm; border-left: .7mm solid var(--red);
+      background: #f6ebeb; line-height: 5mm; font-weight: 700;
+    }
+    .discount { color: var(--red); font-size: 30pt; font-weight: 700; }
+    .discount-caption { line-height: 4mm; margin-top: -.5mm; }
+    .tariff {
+      position: absolute; top: 31mm; width: 62mm; height: 24mm;
+      border: .65pt solid var(--rule);
+    }
+    .tariff .line { left: calc(3mm - .65pt); }
+    .tariff h2, .conditions-title { font-size: 9pt; }
+    .old-price { text-decoration: line-through; }
+    .price { font-size: 16pt; font-weight: 700; }
+    .code { color: #00843D; font-size: 13pt; font-weight: 700; line-height: 0; }
+    .proposal { left: 66mm; max-width: 70mm; overflow-wrap: anywhere; }
+    .conditions { right: 8mm; font-size: 8.2pt; line-height: 10.4pt; margin-top: -1.1pt; }
+    .sender { max-width: 105mm; }
+    .contacts { max-width: 86mm; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main class="coupon">
+    <div class="line left brand" style="--baseline: 8mm">LexRadar</div>
+    <div class="line right muted" style="--baseline: 7.5mm">ИМЕННОЕ ПРЕДЛОЖЕНИЕ</div>
+    <hr class="rule brand-rule" style="--y: 10mm">
+    <h1 class="line left" style="--baseline: 17mm">Специальные условия</h1>
+    <div class="line left muted recipient" style="--baseline: 22mm">{{ organization | e }} · {{ website | e }}</div>
+    {% if demo | default(false) %}
+    <div class="demo">Демонстрационный образец. Не является действующим купоном.</div>
+    {% endif %}
+
+    <div class="line left discount" style="--baseline: 44mm">−{{ discount_percent | e }}%</div>
+    <p class="line left discount-caption" style="--baseline: 49mm">Дополнительная скидка на<br>правовую актуализацию сайта</p>
+
+    {% for tariff in [
+      ('Базовый тариф', '76mm', basic_original_price, basic_price, basic_savings),
+      ('Расширенный тариф', '140mm', extended_original_price, extended_price, extended_savings)
+    ] %}
+    <section class="tariff" style="left: {{ tariff[1] }}">
+      <h2 class="line" style="--baseline: calc(5mm - .65pt)">{{ tariff[0] }}</h2>
+      <div class="line muted old-price" style="--baseline: calc(10mm - .65pt)">{{ tariff[2] | e }} ₽</div>
+      <div class="line price" style="--baseline: calc(17mm - .65pt)">{{ tariff[3] | e }} ₽</div>
+      <div class="line muted" style="--baseline: calc(22mm - .65pt)">Экономия {{ tariff[4] | e }} ₽</div>
+    </section>
+    {% endfor %}
+
+    <hr class="rule" style="--y: 57mm">
+    <div class="line left" style="--baseline: 62mm"><strong>Код: <span class="code">{{ code | e }}</span></strong></div>
+    <div class="line proposal" style="--baseline: 62mm">Исходное КП: {{ source_proposal | e }}</div>
+    <strong class="line right" style="--baseline: 62mm">До {{ valid_through | e }} включительно (МСК)</strong>
+    <hr class="rule" style="--y: 65mm">
+
+    <h2 class="line left conditions-title" style="--baseline: 70mm">Условия использования</h2>
+    <p class="line left conditions" style="--baseline: 74.893mm">Скидка рассчитывается от стоимости работ, указанной в ранее направленном коммерческом предложении, и распространяется на оба тарифа. Для сохранения специальных условий достаточно согласовать заказ в пределах срока действия купона. Немедленная оплата не требуется. Купон действует семь календарных дней, не продлевается автоматически. Дополнительное суммирование с другими скидками допускается только по отдельному согласованию.</p>
+    <hr class="rule" style="--y: 91mm">
+    <div class="line left muted sender" style="--baseline: 96mm">{{ contact_name | e }} · Юрист | LexRadar</div>
+    <div class="line right muted contacts" style="--baseline: 96mm">{{ contact_phone | e }} · {{ contact_email | e }}</div>
+  </main>
+</body>
+</html>
