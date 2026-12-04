@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>LexRadar — Индивидуальный чек-лист</title>
+  <style>
+    @page { size: A4; margin: 16mm; }
+
+    :root {
+      --red: #a7252c;
+      --muted: #536174;
+      --rule: #cbd5e1;
+    }
+
+    body {
+      margin: 0;
+      color: #233044;
+      font: 10.5pt/1.45 Arimo, "Liberation Sans", Arial, sans-serif;
+      overflow-wrap: anywhere;
+    }
+
+    p { margin: 0; }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12pt;
+      padding-bottom: 8pt;
+      border-bottom: 1.5pt solid var(--red);
+      margin-bottom: 18pt;
+    }
+
+    .brand { color: var(--red); font-size: 22.5pt; letter-spacing: -.5pt; }
+    .small { color: var(--muted); font-size: 9pt; }
+    .category { letter-spacing: 1pt; text-transform: uppercase; }
+    h1 {
+      margin: 0 0 8pt;
+      color: #192637;
+      font-size: 24.5pt;
+      line-height: 1.13;
+    }
+
+    .organization { color: var(--muted); margin-bottom: 5pt; }
+    .notice {
+      margin: 14pt 0;
+      padding: 9pt 12pt;
+      border-left: 2.5pt solid var(--red);
+      background: #f7ecec;
+    }
+
+    .intro p + p { margin-top: 5pt; }
+    h2 { margin: 18pt 0 10pt; font-size: 14pt; break-after: avoid; }
+    h3 { margin: 0 0 5pt; font-size: 12pt; }
+    h3 span { color: var(--red); }
+    .finding {
+      border-left: 1.3pt solid var(--rule);
+      padding-left: 12pt;
+      margin-bottom: 10pt;
+      /* shortcut: keep-together requires each card to fit on one printable A4 page. */
+      break-inside: avoid;
+    }
+
+    .finding p + p { margin-top: 3pt; }
+    .intro, .summary, footer { break-inside: avoid; }
+    footer {
+      border-top: 0.75pt solid var(--rule);
+      margin-top: 18pt;
+      padding-top: 7pt;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <strong class="brand">LexRadar</strong>
+    <span class="category small">Практические рекомендации</span>
+  </header>
+
+  <main>
+    <h1>Индивидуальный чек-лист<br>правовой актуализации сайта</h1>
+    <p class="organization">{{ organization }} · {{ site }}</p>
+    <p class="small">Дата исходного аудита: {{ audit_date }}</p>
+
+    {% if demo is not sameas false %}
+    <p class="notice"><strong>Демонстрационный образец.</strong> Не утверждён для внешней отправки.</p>
+    {% endif %}
+
+    <div class="intro">
+      <p>Перечень практических действий подготовлен на основании предварительного аудита сайта. Его можно использовать самостоятельно или передать ответственному специалисту.</p>
+      <p class="small">Текущая работа сайта не проверялась. Рекомендации не означают установления состава правонарушения.</p>
+    </div>
+
+    <section>
+      <h2>Что необходимо проверить и актуализировать</h2>
+      {% for finding in findings %}
+      <article class="finding">
+        <h3><span>{{ loop.index }}.</span> {{ finding.title }}</h3>
+        <p><strong>Приоритет:</strong> {{ finding.priority }}</p>
+        <p><strong>Наблюдение:</strong> {{ finding.observation }}</p>
+        <p class="small"><strong>Источник:</strong> {{ finding.source }}</p>
+        <p><strong>Что сделать:</strong> {{ finding.actions }}</p>
+        <p><strong>Критерий готовности:</strong> {{ finding.acceptance_criterion }}</p>
+        <p><strong>Ответственный:</strong> {{ finding.owner }}</p>
+      </article>
+      {% endfor %}
+    </section>
+
+    <p class="summary small"><strong>После выполнения работ:</strong> проверьте документы и формы в браузере, сохраните результаты и согласуйте юридические выводы с ответственным специалистом.</p>
+  </main>
+
+  <footer class="small">
+    <p>LexRadar · Голубев Константин Анатольевич · Юрист</p>
+    <p>Материал можно использовать независимо от приобретения услуг LexRadar.</p>
+  </footer>
+</body>
+</html>
