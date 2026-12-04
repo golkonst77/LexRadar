@@ -8,6 +8,7 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
 from datetime import date
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -197,14 +198,15 @@ def template_at(api, path):
     return {k: template[k] for k in ('name', 'body', 'isHtml')}
 
 
-def proposal_filename(company_name):
-    if (not isinstance(company_name, str) or not company_name.strip()
-            or any(ord(c) < 32 or c in '/\\' for c in company_name)):
-        raise Hold('Clinic name unsafe for PDF filename')
-    name = 'Коммерческое предложение — ' + company_name + '.pdf'
-    if len(name) > 255:
-        raise Hold('PDF filename too long')
-    return name
+def proposal_filename(company_name, external):
+    prefix = 'Коммерческое предложение — '
+    clean = re.sub(r'[<>:"/\\|?*«»“”„‟]+', ' ', unicodedata.normalize('NFKC', company_name))
+    clean = ''.join(' ' if unicodedata.category(c).startswith('C') else c for c in clean)
+    clean = ' '.join(clean.split()).strip(' .')
+    suffix = ' — ' + hashlib.sha256(external.encode()).hexdigest()[:32] + '.pdf'
+    budget = 255 - len((prefix + suffix).encode())
+    clean = clean.encode()[:budget].decode(errors='ignore').rstrip(' .')
+    return prefix + (clean or 'Организация') + suffix
 
 
 def website_domain(website):
@@ -217,6 +219,8 @@ class Exporter:
     def __init__(self, api, journal, state, definitions):
         self.api, self.journal, self.state = api, journal, state
         self.fields = definitions['Account']['fields']
+        self.created = set()
+        self.pdf_verified = False
 
     def contacts(self, row, account):
         patch = {}
@@ -264,7 +268,7 @@ class Exporter:
             if saved:
                 if not saved.get('id'):
                     raise Hold('Uncertain Attachment POST; reconcile before retry')
-                return saved['id']
+                return {'id': saved['id']}
             steps[step] = {'pending': True}
             save(self.journal, self.state)
             response = self.api.request('POST', kind, payload)
@@ -273,7 +277,7 @@ class Exporter:
                 raise Hold('Invalid uploaded Attachment ID; reconcile before retry')
             steps[step]['id'] = eid
             save(self.journal, self.state)
-            return eid
+            return {'id': eid}
         if saved and saved.get('id'):
             record = self.api.get(kind, saved['id'])
         else:
@@ -294,6 +298,7 @@ class Exporter:
                 try:
                     response = self.api.request('POST', kind, payload)
                     eid = response['id']
+                    self.created.add(kind)
                     steps[step]['id'] = eid
                     save(self.journal, self.state)
                     record = self.api.get(kind, eid)
@@ -312,9 +317,9 @@ class Exporter:
                 raise Hold('CRM verification mismatch: ' + step + '/' + key)
         steps[step] = {'id': record['id']}
         save(self.journal, self.state)
-        return record['id']
+        return record
 
-    def export(self, row, data, sha, template):
+    def export(self, row, data, sha, template, *, account_record=None):
         if len(template['name'].replace('{company_name}', row.get('brand_name') or row['company_name'])) > 179:
             raise Hold('Personalized subject too long')
         external = row['id']
@@ -333,13 +338,24 @@ class Exporter:
         if entry.get('presentation_name', display_name) != display_name:
             raise Hold('Clinic display name changed')
         entry['presentation_name'] = display_name
-        pdf_filename = (proposal_filename(display_name) if entry.get('presentation_version') == 2
-                        else None)
+        pdf_filename = None
+        if entry.get('presentation_version') == 2:
+            steps = entry['steps']
+            if 'pdf_filename' not in entry:
+                # Earlier exports used the literal name once a PDF or Email write began.
+                entry['pdf_filename'] = (
+                    'Коммерческое предложение — ' + display_name + '.pdf'
+                    if {'document_file', 'document', 'email', 'email_attachment'} & steps.keys()
+                    else proposal_filename(display_name, external))
+                save(self.journal, self.state)
+            pdf_filename = entry['pdf_filename']
         entry.setdefault('publish_date', date.today().isoformat())
         marker = 'LexRadar-' + hashlib.sha256((external + ':' + sha).encode()).hexdigest()
         account_id = entry.get('account_id')
         if account_id:
-            account = self.api.get('Account', account_id)
+            account = account_record if account_record is not None else self.api.get('Account', account_id)
+            if account.get('id') != account_id:
+                raise Hold('Account binding changed')
             if (website_domain(account.get('website'))
                     != website_domain(entry.get('account_website', row['website']))
                     or account.get('name') != row['company_name']):
@@ -361,12 +377,12 @@ class Exporter:
                 account_id = account['id']
                 entry['account_website'] = account['website']
             else:
-                account_id = self.ensure(entry, 'account', 'Account',
-                                         {'name': row['company_name'], 'website': row['website'],
-                                          'description': marker, **self.contacts(row, {})}, 'description')
+                account = self.ensure(entry, 'account', 'Account',
+                                      {'name': row['company_name'], 'website': row['website'],
+                                       'description': marker, **self.contacts(row, {})}, 'description')
+                account_id = account['id']
             entry['account_id'] = account_id
             save(self.journal, self.state)
-        account = self.api.get('Account', account_id)
         patch = self.contacts(row, account)
         if patch:
             self.api.request('PUT', 'Account/' + account_id, patch)
@@ -377,8 +393,8 @@ class Exporter:
         # Email attachments are obtained from Document/action/getAttachmentList below.
         adopted = row.get('existing_document_id')
         if adopted:
-            document = self.api.get('Document', adopted)['id']
-            document_file = self.api.get('Document', document).get('fileId')
+            document_record = self.api.get('Document', adopted)
+            document_file = document_record.get('fileId')
         else:
             existing = self.api.request('GET', 'Account/' + account_id + '/documents')
             if not isinstance(existing.get('list'), list) or existing.get('total', len(existing['list'])) > len(existing['list']):
@@ -389,11 +405,11 @@ class Exporter:
             document_file = self.ensure(entry, 'document_file', 'Attachment',
                                         {'name': pdf_filename or marker + '-document.pdf', 'type': 'application/pdf',
                                          'role': 'Attachment', 'relatedType': 'Document',
-                                         'field': 'file', 'file': encoded})
-            document = self.ensure(entry, 'document', 'Document',
-                                   {'name': marker, 'fileId': document_file,
-                                    'publishDate': entry['publish_date'], 'accountsIds': [account_id]})
-        document_record = self.api.get('Document', document)
+                                         'field': 'file', 'file': encoded})['id']
+            document_record = self.ensure(entry, 'document', 'Document',
+                                          {'name': marker, 'fileId': document_file,
+                                           'publishDate': entry['publish_date'], 'accountsIds': [account_id]})
+        document = document_record['id']
         if document_record.get('fileId') != document_file or not document_record.get('fileName'):
             raise Hold('Document PDF ID/name unavailable or changed')
         pdf_name = document_record['fileName']
@@ -406,6 +422,7 @@ class Exporter:
             raise Hold('Document Account relation not verified')
         if hashlib.sha256(self.api.file(document_file)).hexdigest() != sha:
             raise Hold('Uploaded PDF SHA-256 mismatch')
+        self.pdf_verified = True
         if not row.get('email') or row.get('recipient_verified') not in (True, 'true'):
             return {'account_id': account_id, 'document_id': document,
                     'status': 'DOCUMENT_VERIFIED_NO_DRAFT',
@@ -415,8 +432,8 @@ class Exporter:
                     + ('' if entry.get('presentation_version') == 2 else ' [' + marker + ']'),
                     'status': 'Draft', 'to': row['email'], 'from': SENDER,
                     'parentType': 'Account', 'parentId': account_id}
-        email = self.ensure(entry, 'email', 'Email', expected)
-        result = self.api.get('Email', email)
+        result = self.ensure(entry, 'email', 'Email', expected)
+        email = result['id']
         self.verify_email(result, expected)
         names = result.get('attachmentsNames') or {}
         if not isinstance(names, dict) or not pdf_name:
@@ -515,16 +532,16 @@ class Exporter:
             raise Hold('Commercial PDF content refresh required: rename-only refresh cannot replace PDF bytes; '
                        'regenerate PDF and reconcile Document/Email file IDs and SHA-256 before applying')
         clinic = entry.get('presentation_name') or binding['company_name']
-        filename = proposal_filename(clinic)
+        update = entry.get('presentation_update')
+        filename = update['filename'] if update else proposal_filename(clinic, external)
         target = {**template, 'name': template['name'].replace('{company_name}', clinic)}
         if len(target['name']) > 179:
             raise Hold('Personalized subject too long')
         marker = 'LexRadar-' + hashlib.sha256((external + ':' + entry['sha256']).encode()).hexdigest()
         old = {**entry['template'], 'name': entry['template']['name'].replace('{company_name}', clinic)
                + ('' if entry.get('presentation_version') == 2 else ' [' + marker + ']')}
-        update = entry.get('presentation_update')
         if update:
-            if update['target'] != target or update['filename'] != filename:
+            if update['target'] != target:
                 raise Hold('Presentation update target changed')
             old = update['old_email']
         else:
@@ -586,7 +603,7 @@ class Exporter:
                 raise Hold('PDF SHA-256 mismatch after rename')
         action['name'] = filename
         action['source_name'] = filename
-        entry.update(template=template, presentation_version=2, presentation_name=clinic)
+        entry.update(template=template, presentation_version=2, presentation_name=clinic, pdf_filename=filename)
         update['completed'] = True
         save(self.journal, self.state)
         return {'status': 'DRAFT_VERIFIED', 'email_id': email_id, 'document_id': document_id,

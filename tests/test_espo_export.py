@@ -2,6 +2,7 @@
 import base64
 import copy
 import csv
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -168,7 +169,8 @@ class ExportTests(unittest.TestCase):
         self.assertNotIn('sendAt', email)
         self.assertEqual(email['name'], 'Approved subject')
         self.assertEqual(next(iter(email['attachmentsNames'].values())),
-                         'Коммерческое предложение — Fictional Company.pdf')
+                         'Коммерческое предложение — Fictional Company — '
+                         + hashlib.sha256(self.row['id'].encode()).hexdigest()[:32] + '.pdf')
         self.assertEqual(email['body'], 'Approved body')
         self.assertNotIn('messageId', email)
 

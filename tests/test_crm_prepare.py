@@ -57,8 +57,42 @@ class PrepareTests(unittest.TestCase):
         return crm.run([self.row], self.root, self.journal, confirm=confirm, api=self.api)[0]
 
     def web_prepare(self, drafts=False):
+        if not drafts:
+            self.row['crm_readiness'] = crm.readiness(self.row, self.root)
         return crm.run([self.row], self.root, self.journal, confirm=True, api=self.api,
                        accounts_only=not drafts, prepare_drafts=drafts)[0]
+
+    def test_web_export_uses_only_saved_readiness_and_fixed_contract(self):
+        class NoMetadataAPI(FakeAPI):
+            def request(self, method, route, payload=None):
+                if route == 'Metadata' or (payload and 'sendAt' in payload):
+                    raise AssertionError((method, route))
+                return super().request(method, route, payload)
+
+        self.api = NoMetadataAPI()
+        self.row.update(email='office@test.invalid', recipient_verified=True)
+        self.row['website'] = 'https://клиника.invalid/'
+        self.row['crm_readiness'] = crm.readiness(
+            {**self.row, 'website': 'https://' + 'клиника.invalid'.encode('idna').decode() + '/'}, self.root)
+        (self.root / 'dossier').rename(self.root / 'archived-dossier')
+        self.row.pop('dossier')
+        with (patch.object(crm, 'identify', side_effect=AssertionError('identify at export')),
+              patch.object(crm, 'materials', side_effect=AssertionError('dossier at export'))):
+            account = crm.run([self.row], self.root, self.journal, confirm=True,
+                              api=self.api, accounts_only=True)[0]
+            self.assertEqual(account['status'], 'ACCOUNT_VERIFIED')
+            first = self.web_prepare(True)
+            self.assertEqual(first['status'], 'DRAFT_VERIFIED')
+            self.assertEqual(self.api.get('Email', first['email_id'])['status'], 'Draft')
+            writes = len(self.api.posts)
+            self.assertEqual(self.web_prepare(True)['email_id'], first['email_id'])
+            self.assertEqual(len(self.api.posts), writes)
+
+    def test_web_requires_saved_readiness_before_any_crm_request(self):
+        with patch.object(crm.espo, 'API', side_effect=AssertionError('CRM before readiness')):
+            result = crm.run([self.row], self.root, self.journal,
+                             confirm=True, accounts_only=True)[0]
+        self.assertEqual(result['status'], 'HOLD_IDENTITY')
 
     def test_web_saved_account_draft_repeat_and_changed_inputs(self):
         self.api = FakeAPI()
@@ -122,7 +156,7 @@ class PrepareTests(unittest.TestCase):
         self.assertNotIn('resume_protocol', saved)
         self.assertEqual(len(self.api.posts), count)
 
-    def test_web_unknown_email_post_holds_then_recovers_without_duplicate(self):
+    def test_web_unknown_email_post_stays_on_hold_without_duplicate(self):
         self.api = FakeAPI()
         self.row.update(email='test@test.invalid', recipient_verified=True)
         self.web_prepare()
@@ -139,7 +173,8 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(self.web_prepare(True)['status'], 'HOLD')
         self.assertEqual(len(self.api.posts), count)
         self.api.hide = False
-        self.assertEqual(self.web_prepare(True)['status'], 'DRAFT_VERIFIED')
+        # A visible human-readable subject cannot prove ownership of the lost POST.
+        self.assertEqual(self.web_prepare(True)['status'], 'HOLD')
         self.assertEqual(len(self.api.posts), count)
         self.assertEqual(len(self.api.records['Email']), 1)
 
@@ -152,8 +187,8 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(self.web_prepare(True)['status'], 'DOCUMENT_VERIFIED_NO_DRAFT')
         self.assertFalse(self.api.records['Email'])
         count = len(self.api.posts)
-        with patch.object(crm, 'identify', side_effect=crm.IdentityHold('Multiple legal entities')):
-            self.assertEqual(self.web_prepare(True)['status'], 'HOLD_IDENTITY')
+        self.api.records['Account'][next(iter(self.api.records['Account']))]['name'] = 'Другой Account'
+        self.assertEqual(self.web_prepare(True)['status'], 'HOLD_IDENTITY')
         self.assertEqual(len(self.api.posts), count)
 
     def test_web_unconfirmed_legal_entity_prepares_pdf_and_draft_without_duplicates(self):

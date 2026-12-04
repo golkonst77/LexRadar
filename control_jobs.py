@@ -44,15 +44,24 @@ def kill_group(process):
 
 
 class Jobs(AnalysisJobs):
-    def __init__(self, state_dir, parser_dir, results_dir):
+    def __init__(self, state_dir, parser_dir, results_dir, *, read_only=False):
         self.state_dir = Path(state_dir).absolute()
         if any(p.is_symlink() for p in (self.state_dir, *self.state_dir.parents)):
             raise ValueError('State directory must not contain symlinks')
-        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.state_dir, 0o700)
         for name in ('jobs.sqlite3', 'worker.lock'):
             if (self.state_dir / name).is_symlink():
                 raise ValueError('State file must not be a symlink')
+        self.parser_dir, self.results_dir = Path(parser_dir).absolute(), Path(results_dir).absolute()
+        self.parser = Parser()
+        self.lock = threading.RLock()
+        self.read_only = read_only
+        if read_only:
+            self.db = sqlite3.connect((self.state_dir / 'jobs.sqlite3').as_uri() + '?mode=ro',
+                                      uri=True, check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            return
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
         self.owner = open(self.state_dir / 'worker.lock', 'a')
         os.chmod(self.state_dir / 'worker.lock', 0o600)
         try:
@@ -60,10 +69,7 @@ class Jobs(AnalysisJobs):
         except OSError:
             self.owner.close()
             raise ValueError('Another Control Center owns this job directory') from None
-        self.parser_dir, self.results_dir = Path(parser_dir).absolute(), Path(results_dir).absolute()
-        self.parser = Parser()
         self.previews = {}
-        self.lock = threading.RLock()
         self.db = sqlite3.connect(self.state_dir / 'jobs.sqlite3', check_same_thread=False)
         os.chmod(self.state_dir / 'jobs.sqlite3', 0o600)
         self.db.row_factory = sqlite3.Row
@@ -167,8 +173,6 @@ class Jobs(AnalysisJobs):
         with self.lock:
             if self.stopping.is_set():
                 raise ValueError('Сервер останавливается')
-            if self.db.execute('SELECT count(*) FROM jobs').fetchone()[0] >= 1000:
-                raise ValueError('Достигнут лимит журнала: 1000 заданий')
             if self.db.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0] >= 100:
                 raise ValueError('Очередь заполнена')
             identifier = preview['id'] if preview else uuid.uuid4().hex
@@ -218,6 +222,12 @@ class Jobs(AnalysisJobs):
             params = json.loads(row['params'])
             if row['kind'] == 'parser-v3' and self.parser.diagnostic(params['industry']):
                 raise ValueError('Parser v3 недоступен; смотрите диагностику')
+            if 'repass_sources' in params:
+                from control_offers import repass_skip_reason
+
+                if reason := repass_skip_reason(self, params):
+                    status, error = 'skipped', reason
+                    return
             command = (self.analysis_command(params, directory) if row['kind'] == 'analysis-site' else
                        self.parser.command(params, directory) if row['kind'] == 'parser-v3' else self.command(row['kind']))
             if row['kind'] == 'parser-v3':
@@ -260,6 +270,10 @@ class Jobs(AnalysisJobs):
             if not error:
                 status = 'succeeded' if code == 0 else 'failed'
                 error = '' if code == 0 else f'Код завершения: {code}'
+                if 'repass_sources' in params and code in {3, 4}:
+                    status = 'skipped'
+                    error = ('Сохранённое досье отсутствует' if code == 3 else
+                             'Нет пригодного досье: проверка материалов или привязки к домену не пройдена')
                 if code == 0 and row['kind'] == 'parser-v3':
                     result, error = self.parser.result(directory, params['target'])
                     self._update(identifier, result=json.dumps(result, ensure_ascii=False))
@@ -281,12 +295,16 @@ class Jobs(AnalysisJobs):
             with self.lock:
                 if self.get(identifier)['cancel'] or self.stopping.is_set():
                     status, error = 'cancelled', 'Отменено пользователем или остановкой сервера'
+                if status == 'succeeded' and 'repass_sources' in params:
+                    if reason := repass_skip_reason(self, params):
+                        status, error = 'skipped', reason
                 self._update(identifier, status=status, error=error, ended=now(), output=log_text(output))
-                if row['kind'] == 'analysis-site':
+                if row['kind'] == 'analysis-site' and status != 'skipped':
                     from control_offers import publish, cleanup
                     try:
                         publish(self, self.get(identifier))
-                        cleanup(self)
+                        if 'repass_sources' not in params:
+                            cleanup(self)
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         self._update(identifier, error=error or 'Не удалось обновить актуальное КП; прежняя версия сохранена')
 
@@ -303,6 +321,10 @@ class Jobs(AnalysisJobs):
                 self.wake.clear()
 
     def close(self):
+        if self.read_only:
+            with self.lock:
+                self.db.close()
+            return
         self.stopping.set()
         self.wake.set()
         self.thread.join()

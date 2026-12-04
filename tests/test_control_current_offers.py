@@ -32,7 +32,7 @@ class CurrentOffersTest(unittest.TestCase):
         from control_analysis import target
         job = dict(id=identifier, kind='analysis-site', status=status, created='2026-10-30',
                    ended='2026-10-30T12:00:00Z', params=json.dumps(dict(
-                       lead_id=identifier, url=url, domain=target(url)[1])))
+                       lead_id=identifier, name='Clinic', url=url, domain=target(url)[1])))
         with self.jobs.lock:
             self.jobs.db.execute('INSERT INTO jobs(id,kind,status,created,ended,params) VALUES(:id,:kind,:status,:created,:ended,:params)', job)
             self.jobs.db.commit()
@@ -82,6 +82,49 @@ class CurrentOffersTest(unittest.TestCase):
         handler.proposals_page()
         self.assertIn('2026-10-30T12:00:00Z', pages[0])
         self.assertNotIn('/proposal-files/old/', pages[0])
+
+    def test_crm_workflow_reads_saved_contacts_and_identity_without_dossier(self):
+        from control_enrichment import read_file
+        from src.lexradar import crm_prepare as crm
+
+        with patch('control_enrichment.commercial_decision', return_value=('READY', 'accepted')):
+            job, base = self.saved('ready')
+            dossier = base / 'dossier'
+            dossier.mkdir()
+            artifacts = dossier / 'artifacts'
+            artifacts.mkdir()
+            text = 'Контакты office@clinic.ru'
+            source = b'<html>contacts</html>'
+            (artifacts / 'page-0001.html').write_bytes(source)
+            (artifacts / 'page-0001.txt').write_text(text)
+            (dossier / 'collection.json').write_text(json.dumps({
+                'schema_version': '0.2', 'target_url': 'https://clinic.ru/',
+                'pages': [dict(evidence_id='page-0001', http_status=200,
+                               final_url='https://clinic.ru/contacts', text=text,
+                               reading={'source_sha256': hashlib.sha256(source).hexdigest()})],
+            }))
+            with (self.jobs.lock, patch.object(crm, 'identify', wraps=crm.identify) as identify,
+                  patch('control_enrichment.commercial_decision', side_effect=AssertionError('requalify READY'))):
+                publish(self.jobs, job, legacy=True)
+                publish(self.jobs, job, legacy=True)
+                self.assertEqual(identify.call_count, 1)
+            handler = object.__new__(MVPHandler)
+            handler.path = '/crm/preview'
+            handler.server = SimpleNamespace(jobs=self.jobs)
+            lead = dict(id='ready', name='Clinic', websites=['https://clinic.ru/'], phone='123', email='')
+            handler.index = lambda: {'leads': [lead]}
+
+            def read_saved(root, path, *args, **kwargs):
+                if 'dossier' in Path(path).parts:
+                    raise AssertionError('dossier read from CRM workflow')
+                return read_file(root, path, *args, **kwargs)
+
+            with (patch('control_enrichment.read_file', side_effect=read_saved),
+                  patch.object(crm, 'identify', side_effect=AssertionError('identify from CRM workflow'))):
+                offer, = handler.workflow()[0]['offers']
+            self.assertEqual(offer['saved']['contacts'][0]['email'], 'office@clinic.ru')
+            self.assertEqual(offer['crm_readiness']['identity']['method'], 'clinic_domain')
+            self.assertEqual(offer['hashes']['pdf'], offer['crm_readiness']['materials'][0]['sha256'])
 
     def test_hold_reject_error_keep_success_and_own_status(self):
         _, base = self.saved('old')

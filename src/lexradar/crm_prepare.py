@@ -65,6 +65,10 @@ class IdentityHold(espo.Hold):
     pass
 
 
+class MissingPageEvidence(FileNotFoundError):
+    pass
+
+
 def identify(row, root, entry, *, clinic_account=False):
     """Use saved same-host captures, never audit conclusions or brand similarity."""
     def domain(url):
@@ -113,9 +117,12 @@ def identify(row, root, entry, *, clinic_account=False):
                     raise IdentityHold('Invalid saved page evidence ID')
                 original = dossier / 'artifacts' / (eid + '.html')
                 text_file = dossier / 'artifacts' / (eid + '.txt')
-                if (digest(original.read_bytes()) != page.get('reading', {}).get('source_sha256') or
-                        text_file.read_text() != page.get('text')):
-                    raise IdentityHold('Saved page hash/text mismatch: ' + url)
+                try:
+                    if (digest(original.read_bytes()) != page.get('reading', {}).get('source_sha256') or
+                            text_file.read_text() != page.get('text')):
+                        raise IdentityHold('Saved page hash/text mismatch: ' + url)
+                except FileNotFoundError as exc:
+                    raise MissingPageEvidence(eid) from exc
             text = identity_text(page['text'])
             # Only an explicit parenthesized short legal name establishes an alias.
             for full, short in re.findall(
@@ -225,6 +232,71 @@ def identify(row, root, entry, *, clinic_account=False):
                 'identifiers': {}, 'legal_candidates': list(names.values())}
 
 
+# Fixed Account fields used by the Control Center transfer. Document and Email
+# payloads and their read-back verification live in Exporter.
+WEB_DEFINITIONS = {'Account': {'fields': {
+    'emailAddress': {'type': 'email'},
+    'phoneNumber': {'type': 'phone'},
+    'cSegment': {'type': 'enum', 'options': ['Не определено']},
+}}}
+WEB_LETTER = 'Account only: подтверждённый READY из Control Center'
+
+
+def binding_key(row, items):
+    binding = {'host': espo.website_domain(row['website']), 'company': row['company_name'],
+               'materials': items, 'letter': row['letter_text']}
+    return digest(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode())
+
+
+def web_retry_stage(entry, draft):
+    result = entry.get('result', {})
+    errors = result.get('errors', [])
+    read_failed = len(errors) == 1 and re.match(
+        r'CRM (?:HTTP (?:429|5\d\d):|connection failed \([^)]+\):|invalid JSON(?: object)?:) GET ',
+        errors[0].get('error', ''))
+    rejected_filename = (draft.get('steps') == {} and
+                         errors in ([{'error': 'Clinic name unsafe for PDF filename'}],
+                                    [{'error': 'PDF filename too long'}]))
+    if entry.get('account_id') and 'draft_contact' in entry:
+        if (result.get('status') == 'ACCOUNT_VERIFIED'
+                or (result.get('status') == 'HOLD' and
+                    (draft.get('resume_protocol') == 1 or rejected_filename or (not draft and read_failed)))):
+            return 'draft'
+    if (result.get('status') == 'HOLD' and read_failed and not draft
+            and entry.get('steps') in ({}, {'account': {'pending': True}})
+            and not any(entry.get(k) or result.get(k) for k in
+                        ('account_id', 'document_id', 'email_id', 'draft_error', 'draft_failure'))):
+        return 'account'
+    return None
+
+
+def readiness_host(website):
+    return espo.website_domain(website).rstrip('.').encode('idna').decode('ascii')
+
+
+def readiness(row, root):
+    """Prepare a local CRM snapshot while publishing an approved PDF."""
+    items = [{k: v for k, v in item.items() if k != 'data'} for item in materials(row, root)]
+    snapshot = {'materials': items,
+                'company_name': row['company_name'], 'host': readiness_host(row['website']),
+                'letter': row['letter_text']}
+    try:
+        snapshot['identity'] = identify(row, root, {}, clinic_account=True)
+    except MissingPageEvidence as exc:
+        snapshot['identity'] = {
+            'verified': False, 'method': 'clinic_domain',
+            'company_name': row['company_name'], 'brand_name': row['company_name'],
+            'legal_name': None, 'legal_entity_status': 'unconfirmed',
+            'reason': f'Saved page evidence missing: {exc}',
+            'evidence': [], 'identifiers': {}, 'legal_candidates': [],
+        }
+    except IdentityHold as exc:
+        snapshot['identity_error'] = str(exc)
+    except (OSError, ValueError, KeyError, TypeError):
+        snapshot['identity_error'] = 'Saved identity evidence missing, unreadable or malformed'
+    return snapshot
+
+
 class Prepare(espo.Exporter):
     def ensure(self, entry, step, kind, payload, field='name'):
         if kind != 'Attachment':
@@ -236,7 +308,7 @@ class Prepare(espo.Exporter):
             record = self.api.get(kind, saved['id'])
             if any(record.get(k) != v for k, v in payload.items() if k != 'file'):
                 raise espo.Hold('Attachment verification mismatch')
-            return record['id']
+            return record
         entry['steps'][step] = {'pending': True}
         espo.save(self.journal, self.state)
         response = self.api.request('POST', kind, payload)
@@ -274,15 +346,15 @@ class Prepare(espo.Exporter):
 
     def account(self, row, entry, marker, *, preview=False, reconciliation=None):
         host = espo.website_domain(row['website'])
-        candidates = self.api.find('Account', 'website', host, operator='contains')
-        candidates = [c for c in candidates if espo.website_domain(c.get('website')) == host]
+        website_matches = self.api.find('Account', 'website', host, operator='contains')
+        candidates = [c for c in website_matches if espo.website_domain(c.get('website')) == host]
         candidates += self.api.find('Account', 'name', row['company_name'])
         saved_id = entry.get('account_id') or entry.get('steps', {}).get('account', {}).get('id')
-        if saved_id:
-            candidates.append(self.api.get('Account', saved_id))
         if entry.get('network'):
             network = entry['network']
-            related = self.api.find('Account', 'website', main_domain(row['website']), operator='contains')
+            domain = main_domain(row['website'])
+            related = (list(website_matches) if domain == host
+                       else self.api.find('Account', 'website', domain, operator='contains'))
             for key in network_keys(network):
                 if key.startswith('name:'):
                     related += self.api.find('Account', 'name', key[5:], operator='contains')
@@ -292,11 +364,13 @@ class Prepare(espo.Exporter):
                     if espo.website_domain(candidate.get('website')) != host:
                         raise espo.Hold('DUPLICATE_NETWORK: existing Account ' + candidate['id'])
                     candidates.append(candidate)
-        candidates = {c['id']: c for c in candidates}
-        if len(candidates) > 1:
+        candidate_ids = {c['id'] for c in candidates}
+        if saved_id:
+            candidate_ids.add(saved_id)
+        if len(candidate_ids) > 1:
             raise IdentityHold('Ambiguous Account; reconcile verified identity')
-        if candidates:
-            account = self.api.get('Account', next(iter(candidates)))
+        if candidate_ids:
+            account = self.api.get('Account', next(iter(candidate_ids)))
             if identity_name(account.get('name', '')) != identity_name(row['company_name']) or espo.website_domain(account.get('website')) != host:
                 raise IdentityHold('Account identity conflict; no duplicate or reassignment allowed')
             account_id = account['id']
@@ -325,18 +399,20 @@ class Prepare(espo.Exporter):
                 if found:
                     raise espo.Hold('Existing Account marker; reconcile before retry')
                 response = self.api.request('POST', 'Account', payload)
+                self.created.add('Account')
                 entry['steps']['account']['id'] = response['id']
                 espo.save(self.journal, self.state)
-            account_id = self.ensure(entry, 'account', 'Account', {
+            account = self.ensure(entry, 'account', 'Account', {
                 'name': row['company_name'], 'website': row['website'], 'description': marker,
                 **self.contacts({'phones': []}, {})}, 'description')
+            account_id = account['id']
         if entry.get('account_id', account_id) != account_id:
             raise espo.Hold('Saved Account binding changed')
         if preview:
-            return account_id
+            return account
         entry['account_id'] = account_id
         espo.save(self.journal, self.state)
-        return account_id
+        return account
 
     def document(self, entry, account, marker, item, definitions):
         fields = definitions.get('Document', {}).get('fields', {})
@@ -370,10 +446,10 @@ class Prepare(espo.Exporter):
         attachment = self.ensure(entry, step + '-file', 'Attachment', {
             'name': name + '-' + Path(item['path']).name, 'type': mime,
             'role': 'Attachment', 'relatedType': 'Document', 'field': 'file',
-            'file': 'data:' + mime + ';base64,' + base64.b64encode(item['data']).decode()})
+            'file': 'data:' + mime + ';base64,' + base64.b64encode(item['data']).decode()})['id']
         document = self.ensure(entry, step, 'Document', {
             'name': name, 'fileId': attachment, 'publishDate': entry['publish_date'],
-            'accountsIds': [account]})
+            'accountsIds': [account]})['id']
         links = self.api.request('GET', 'Document/' + document + '/accounts')
         if {r.get('id') for r in links.get('list', [])} != {account}:
             raise espo.Hold('Document belongs to different/ambiguous Account; unchanged')
@@ -390,6 +466,8 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
         state = json.loads(journal.read_text()) if journal.exists() else {}
         for row in rows:
             result = {'id': row.get('id') if isinstance(row, dict) else None, 'status': 'HOLD', 'errors': [], 'warnings': [], 'materials': []}
+            record_result = True
+            worker = exporter = None
             try:
                 if not isinstance(row, dict):
                     raise espo.Hold('Row must be an object')
@@ -401,13 +479,39 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                         result.update(decision)
                         result['errors'].append({'error': 'Network representative: ' + decision['representative_name']})
                         continue
-                items = materials(row, root)
+                web = prepare_drafts or (accounts_only and account_reconciliations is None)
+                entry = state.get(row['id'], {})
+                host = espo.website_domain(row['website'])
+                if web:
+                    record_result = False
+                    snapshot = row.get('crm_readiness') or {}
+                    if (not isinstance(snapshot, dict)
+                            or snapshot.get('company_name') != row['company_name']
+                            or snapshot.get('host') != readiness_host(row['website'])
+                            or snapshot.get('letter') != row['letter_text']):
+                        raise IdentityHold('CRM readiness missing or belongs to a different organization')
+                    if snapshot.get('identity_error'):
+                        raise IdentityHold(snapshot['identity_error'])
+                    identity = snapshot.get('identity')
+                    recorded = snapshot.get('materials')
+                    if (not isinstance(identity, dict) or type(identity.get('verified')) is not bool
+                            or not isinstance(identity.get('company_name'), str)
+                            or not identity['company_name'].strip()
+                            or not isinstance(recorded, list) or not recorded):
+                        raise IdentityHold('Invalid saved CRM readiness')
+                    validation_row = row if prepare_drafts else {**row, 'email': '', 'phones': []}
+                    data, sha = espo.validate({**validation_row, 'export_approved': True}, root)
+                    pdf = {'path': str((root / row['pdf_path']).resolve()), 'sha256': sha, 'pdf': True}
+                    if sha != row['pdf_sha256'] or pdf != recorded[0]:
+                        raise espo.Hold('PDF differs from recorded readiness')
+                    items = [{**pdf, 'data': data}]
+                    key = binding_key(row, recorded)
+                else:
+                    items = materials(row, root)
                 result['materials'] = [{k: v for k, v in item.items() if k != 'data'} for item in items]
                 result['identity_verified'] = row.get('identity_verified') is True
-                binding = {'host': espo.website_domain(row['website']), 'company': row['company_name'],
-                           'materials': result['materials'], 'letter': row['letter_text']}
-                key = digest(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode())
-                entry = state.get(row['id'], {})
+                if not web:
+                    key = binding_key(row, result['materials'])
                 changed = bool(entry and entry.get('binding') != key)
                 reprepare = (changed and (accounts_only or prepare_drafts)
                              and row['id'].startswith('web-account-')
@@ -417,11 +521,19 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                              and not entry.get('draft_error'))
                 if changed and not reprepare:
                     raise espo.Hold('Manifest changed under saved ID; reconcile journal')
-                try:
-                    result['identity'] = identify(row, root, {} if reprepare else entry,
-                                                  clinic_account=accounts_only or prepare_drafts)
-                except (OSError, ValueError, KeyError, TypeError):
-                    raise IdentityHold('Saved identity evidence missing, unreadable or malformed') from None
+                record_result = True
+                if web:
+                    previous = entry.get('result', {}).get('identity')
+                    if (not changed and entry.get('account_id') and isinstance(previous, dict)
+                            and previous.get('verified') is True and previous.get('company_name')
+                            and identity.get('reason') == 'No legal identity evidence on saved same-domain pages'):
+                        identity = previous
+                    result['identity'] = identity
+                else:
+                    try:
+                        result['identity'] = identify(row, root, entry, clinic_account=accounts_only)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        raise IdentityHold('Saved identity evidence missing, unreadable or malformed') from None
                 result['identity_verified'] = result['identity']['verified']
                 if not result['identity_verified']:
                     result['warnings'].append({'error': 'Legal entity unconfirmed; clinic Account only'})
@@ -430,9 +542,10 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                         if api is None:
                             api = espo.API()
                         worker = Prepare(api, journal, state, {'Account': {'fields': {}}})
-                        result['account_id'] = worker.account(
+                        account_record = worker.account(
                             {**row, 'company_name': result['identity']['company_name']},
                             entry, '', preview=True)
+                        result['account_id'] = account_record['id'] if account_record else None
                         result['crm_identity_checked'] = True
                     result['status'] = 'PREVIEW'
                     continue
@@ -458,7 +571,9 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                                        == identity_name(result['identity']['company_name'])
                                        and all(saved_binding.get(k) == row.get(k, '')
                                                for k in ('website', 'email')))
-                    resumable = saved_draft.get('resume_protocol') == 1
+                    resumable = (saved_draft.get('resume_protocol') == 1
+                                 or (previous.get('status') == 'HOLD'
+                                     and web_retry_stage(entry, saved_draft) == 'draft'))
                     if entry.get('draft_error') and not (binding_failure or resumable):
                         raise espo.Hold('Previous draft failure; outcome unknown. Сверьте Account, Document/PDF и Email в CRM с журналом; пустые steps не разрешают повтор POST. Не сбрасывайте draft_error.')
                     if (saved_draft and not (resumable or binding_failure)
@@ -468,15 +583,12 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                         raise espo.Hold('ACCOUNT_VERIFIED required before preparing draft')
                     if api is None:
                         api = espo.API()
-                    definitions = espo.check_schema(api)
+                    definitions = WEB_DEFINITIONS
                     worker = Prepare(api, journal, state, definitions)
                     verified_row = {**row, 'company_name': result['identity']['company_name']}
-                    account = worker.account(verified_row, entry, '', preview=True)
+                    account_record = worker.account(verified_row, entry, '', preview=True)
                     # The exporter requires the exact CRM spelling after our normalized identity check.
-                    account_record = api.get('Account', account)
-                    if (identity_name(account_record.get('name', '')) != identity_name(verified_row['company_name'])
-                            or espo.website_domain(account_record.get('website')) != binding['host']):
-                        raise IdentityHold('Account identity conflict; no duplicate or reassignment allowed')
+                    account = account_record['id']
                     if reprepare:
                         entry.setdefault('previous_bindings', []).append(entry['binding'])
                         entry['binding'] = key
@@ -494,7 +606,6 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                         raise espo.Hold('Draft Account binding changed')
                     export_row = {**verified_row, 'id': draft_id, 'export_approved': True,
                                   'brand_name': row['company_name']}
-                    espo.validate(export_row, root)
                     saved_binding = draft.get('binding')
                     export_binding = {k: export_row.get(k, '') for k in ('company_name', 'website', 'email')}
                     if (binding_failure and saved_binding
@@ -505,19 +616,20 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                     existing_document = entry.get('steps', {}).get(material_step, {}).get('id')
                     if existing_document:
                         export_row['existing_document_id'] = existing_document
-                    template = espo.template_at(api, None)
                     draft['resume_protocol'] = 1
                     espo.save(journal, state)
-                    result.update(espo.Exporter(api, journal, state, definitions).export(
-                        export_row, items[0]['data'], items[0]['sha256'], template))
+                    template = espo.template_at(api, None)
+                    exporter = espo.Exporter(api, journal, state, definitions)
+                    result.update(exporter.export(
+                        export_row, items[0]['data'], items[0]['sha256'], template, account_record=account_record))
                     entry.pop('draft_error', None)
                     continue
                 if api is None:
                     api = espo.API()
-                definitions = api.request('GET', 'Metadata').get('entityDefs', {})
-                for kind, required in {'Account': ('name', 'website', 'description')}.items():
-                    if any(k not in definitions.get(kind, {}).get('fields', {}) for k in required):
-                        raise espo.Hold('Required CRM schema unavailable: ' + kind)
+                definitions = WEB_DEFINITIONS if web else api.request('GET', 'Metadata').get('entityDefs', {})
+                if not web and any(k not in definitions.get('Account', {}).get('fields', {})
+                                   for k in ('name', 'website', 'description')):
+                    raise espo.Hold('Required CRM schema unavailable: Account')
                 entry = state.setdefault(row['id'], {'binding': key, 'steps': {},
                                                     'publish_date': date.today().isoformat()})
                 if accounts_only:
@@ -531,7 +643,7 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
                                                     or not accounts_only or prepare_drafts):
                     raise espo.Hold('Account retry requires unchanged binding, accounts_only and no draft')
                 account = worker.account({**row, 'company_name': result['identity']['company_name']}, entry, marker,
-                                         reconciliation=reconciliation)
+                                         reconciliation=reconciliation)['id']
                 result['account_id'] = account
                 if accounts_only:
                     if reprepare:
@@ -591,7 +703,11 @@ def run(rows, root, journal, *, confirm=False, api=None, check_crm=False, accoun
             except (OSError, ValueError, KeyError, TypeError):
                 result['errors'].append({'error': 'Local/API failure; inspect journal before retry'})
             finally:
-                if confirm and result['status'] != 'DUPLICATE_NETWORK' and isinstance(row, dict) and row.get('id') in state:
+                if accounts_only or prepare_drafts:
+                    result['created'] = sorted({kind for stage in (worker, exporter) if stage
+                                                for kind in stage.created})
+                    result['pdf_verified'] = bool(exporter and exporter.pdf_verified)
+                if confirm and record_result and result['status'] != 'DUPLICATE_NETWORK' and isinstance(row, dict) and row.get('id') in state:
                     if prepare_drafts:
                         draft = state.get(row['id'] + ':draft', {})
                         if draft.get('account_id'):

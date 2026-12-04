@@ -1,0 +1,7 @@
+lexradar-operator ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/lexradar-admin restart, \
+    /usr/local/sbin/lexradar-admin maintenance-on, \
+    /usr/local/sbin/lexradar-admin maintenance-off, \
+    /usr/local/sbin/lexradar-admin status, \
+    /usr/local/sbin/lexradar-admin stop, \
+    /usr/local/sbin/lexradar-admin start, \
+    /usr/local/sbin/lexradar-admin logs

@@ -57,15 +57,27 @@ def _glyph_map(font):
     return bytes(mapping)
 
 
-def write_pdf(lines, output: Path, *, font_path: Path | None = None):
+def write_pdf(lines, output: Path, *, font_path: Path | None = None, proof_mark: tuple[str, str] | None = None):
     """Export plain text with embedded Cyrillic font; no browser, URLs or JavaScript."""
     font_path = font_path or Path("/usr/share/fonts/truetype/freefont/FreeMono.ttf")
     font_bytes = font_path.read_bytes()
     glyphs = _glyph_map(font_bytes)
-    text_lines = []
-    for line in lines:
-        text_lines.extend(textwrap.wrap(str(line), width=88) or [""])
-    for char in "".join(text_lines):
+    if proof_mark:
+        pages = []
+        for section in lines:
+            wrapped = [
+                (style, part)
+                for style, line in section
+                for part in (textwrap.wrap(line, width=88 if style != "heading" else 61) or [""])
+            ]
+            pages.extend(wrapped[i : i + 43] for i in range(0, len(wrapped), 43))
+    else:
+        text_lines = []
+        for line in lines:
+            text_lines.extend(textwrap.wrap(str(line), width=88) or [""])
+        pages = [[("plain", line) for line in text_lines[i : i + 54]]
+                 for i in range(0, len(text_lines), 54)]
+    for char in "".join(line for page in pages for _, line in page) + "".join(proof_mark or ()):
         code = ord(char)
         if code > 65535 or (not char.isspace() and glyphs[code * 2 : code * 2 + 2] == b"\0\0"):
             raise ValueError(f"PDF font does not cover U+{code:04X}")
@@ -122,19 +134,38 @@ endcmap CMapName currentdict /CMap defineresource pop end end"""
             ToUnicode=stream(unicode_map),
         )
     )
-    for offset in range(0, len(text_lines), 54):
+    def text(line):
+        return "<" + line.encode("utf-16-be").hex() + "> Tj"
+
+    for number, lines_on_page in enumerate(pages, start=1):
         page = writer.add_blank_page(width=595, height=842)
         page[NameObject("/Resources")] = _dict(Font=_dict(F1=font))
-        content = ["BT /F1 10 Tf 13 TL 32 804 Td"]
-        for line in text_lines[offset : offset + 54]:
-            content.append("<" + line.encode("utf-16-be").hex() + "> Tj T*")
+        if proof_mark:
+            content = [
+                "0.706 0.137 0.094 RG 2 w 36 779 m 559 779 l S",
+                "BT /F1 20 Tf 0.706 0.137 0.094 rg 36 790 Td " + text("LexRadar") + " ET",
+                "BT /F1 10 Tf 0.392 0.455 0.545 rg 350 792 Td "
+                + text("Правовой стресс-тест") + " ET",
+                "0.886 0.910 0.941 RG 0.8 w 36 65 m 559 65 l S",
+                "BT /F1 9 Tf 11 TL 0.392 0.455 0.545 rg 36 51 Td "
+                + text(proof_mark[0]) + " T* " + text(proof_mark[1]) + " ET",
+                f"BT /F1 10 Tf 545 40 Td {text(str(number))} ET",
+                "BT 15 TL 36 751 Td",
+            ]
+            for style, line in lines_on_page:
+                color = "0.706 0.137 0.094" if style == "risk" else "0.118 0.161 0.231"
+                size = 14 if style == "heading" else 9.8
+                content.append(f"/F1 {size} Tf {color} rg {text(line)} T*")
+        else:
+            content = ["BT /F1 10 Tf 13 TL 32 804 Td"]
+            content.extend(text(line) + " T*" for _, line in lines_on_page)
         content.append("ET")
         page[NameObject("/Contents")] = stream("\n".join(content).encode("ascii"))
     with output.open("xb") as target:
         writer.write(target)
 
 
-def write_html_pdf(html: str, output: Path):
+def write_html_pdf(html: str, output: Path, *, proposal_print_style: bool = True):
     """Client PDF from the same HTML/CSS, with all external requests disabled."""
     from playwright.sync_api import sync_playwright
 
@@ -157,9 +188,9 @@ def write_html_pdf(html: str, output: Path):
                 .motivation-block { break-inside: avoid; }
                 div[style*="border:solid #F7C6C1"] { break-inside: avoid; }
             }</style>"""
-            page.set_content(
-                html.replace("</head>", print_style + "</head>", 1), wait_until="domcontentloaded"
-            )
+            if proposal_print_style:
+                html = html.replace("</head>", print_style + "</head>", 1)
+            page.set_content(html, wait_until="domcontentloaded")
             content = page.pdf(format="A4", print_background=True, prefer_css_page_size=True)
         finally:
             browser.close()

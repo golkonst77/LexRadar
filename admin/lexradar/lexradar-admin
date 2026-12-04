@@ -1,0 +1,68 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# != 1 ]]; then
+    echo 'Usage: lexradar-admin {restart|maintenance-on|maintenance-off|status|stop|start|logs}' >&2
+    exit 2
+fi
+case "$1" in
+    restart|maintenance-on|maintenance-off|status|stop|start|logs) ;;
+    *) echo 'Unknown command' >&2; exit 2 ;;
+esac
+if (( EUID != 0 )); then
+    echo 'Run via sudo' >&2
+    exit 1
+fi
+
+unit=lexradar-web.service
+state_dir=/etc/lexradar-admin
+mode_file=$state_dir/mode.env
+
+check_health() {
+    local attempt code
+    for ((attempt = 0; attempt < 30; attempt++)); do
+        if code=$(/usr/bin/curl -q --noproxy '*' --silent --max-time 1 \
+            --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/health) &&
+            [[ $code == 200 ]] && /usr/bin/systemctl is-active --quiet "$unit"; then
+            echo 'Health: HTTP 200'
+            return
+        fi
+        /usr/bin/sleep 1
+    done
+    echo 'Health check failed: expected HTTP 200 from an active service' >&2
+    return 1
+}
+
+case "$1" in
+    logs) exec /usr/bin/journalctl --unit="$unit" --lines=100 --no-pager ;;
+esac
+
+exec 9>"$state_dir/lock"
+/usr/bin/flock -w 75 9
+
+case "$1" in
+    status)
+        case $(<"$mode_file") in
+            LEXRADAR_ADMIN_MODE=--maintenance) echo 'Configured mode: maintenance' ;;
+            LEXRADAR_ADMIN_MODE=) echo 'Configured mode: normal' ;;
+            *) echo 'Invalid mode configuration' >&2; exit 1 ;;
+        esac
+        /usr/bin/systemctl status --no-pager "$unit"
+        ;;
+    stop) /usr/bin/systemctl stop "$unit" ;;
+    start|restart)
+        /usr/bin/systemctl "$1" "$unit"
+        check_health
+        ;;
+    maintenance-on|maintenance-off)
+        mode=
+        [[ $1 != maintenance-on ]] || mode=--maintenance
+        tmp=$(/usr/bin/mktemp -- "$state_dir/mode.XXXXXX")
+        trap '/usr/bin/rm -f -- "$tmp"' EXIT
+        printf 'LEXRADAR_ADMIN_MODE=%s\n' "$mode" > "$tmp"
+        /usr/bin/mv -fT -- "$tmp" "$mode_file"
+        trap - EXIT
+        /usr/bin/systemctl restart "$unit"
+        check_health
+        ;;
+esac

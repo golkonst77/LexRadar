@@ -3,9 +3,13 @@ import argparse
 import fcntl
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
+from copy import copy, deepcopy
 from contextlib import closing
 from datetime import datetime, timezone
 from collections import Counter
@@ -13,11 +17,11 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from control_center import ControlHandler, organization_page
+from control_center import ControlHandler
 from control_catalog import Catalog, domain
 from control_jobs import Jobs
 from control_leads import DEFAULT_PARSER_DIR, analysis_rows, merge_leads
-from control_analysis import target
+from control_analysis import target, industry_round_robin
 from control_pages import esc, link, crm_status, crm_entity_links
 from control_enrichment import observation
 from control_results import read_file
@@ -33,7 +37,7 @@ NAV = '''<a href="/">Обзор</a><a href="/collect">Сбор организа�
 
 def hold_category(row):
     reason = row['saved']['reason']
-    if reason == 'no_confirmed_triggers_1_2_3_5':
+    if reason == 'no_confirmed_triggers_1_2_3_5' or reason.startswith('no_confirmed_approved_block_basis:'):
         return 'evidence'
     if reason == 'finding_reliability_requires_review':
         return 'review'
@@ -122,8 +126,9 @@ class MVPJobs(Jobs):
                     continue
                 candidates.append(record)
                 seen.update(hosts)
-                if count is not None and len(candidates) >= count:
-                    break
+            candidates = list(industry_round_robin(candidates))
+            if count is not None:
+                candidates = candidates[:count]
             if not candidates:
                 raise ValueError('Нет новых сайтов для анализа: сайты уже проверены, находятся в очереди или недоступны. Для ошибок используйте отдельный повтор.')
             token, preview = super().preview_analysis(candidates, completed=completed)
@@ -143,6 +148,12 @@ class MVPJobs(Jobs):
 class MVPHandler(ControlHandler):
     def index(self):
         data = super().index()
+        from control_leads import load_leads
+        imported, warnings = load_leads(self.server.state_dir / 'csv-imports')
+        if imported or warnings:
+            data = {**data, 'leads': merge_leads(data['leads'] + imported),
+                    'warnings': data['warnings'] + warnings}
+            data['domain_counts'] = Counter(domain(url) for r in data['leads'] for url in r['websites'])
         if urlsplit(self.path).path in {'/analysis', '/analysis/preview'}:
             run = parse_qs(urlsplit(self.path).query).get('run', [''])[0]
             if run:
@@ -183,13 +194,67 @@ class MVPHandler(ControlHandler):
         jobs = getattr(self.server, 'jobs', None)
         if jobs:
             with jobs.lock:
-                return self._workflow()
-        return self._workflow()
+                return self._cached_workflow()
+        return self._cached_workflow()
+
+    def _cached_workflow(self):
+        self.workflow_snapshot = None
+        path = urlsplit(getattr(self, 'path', ''))
+        fresh = (getattr(self, 'command', '') == 'POST' or path.path in {'/crm/preview'}
+                 or path.path.startswith('/proposal-files/'))
+        filtered = path.path == '/analysis' and bool(parse_qs(path.query).get('run'))
+        lock = getattr(self.server, 'workflow_lock', None)
+        if fresh or filtered or lock is None:
+            if fresh and getattr(self.server, 'catalog', None):
+                self.server.catalog.snapshot(force=True)
+            return self._workflow()
+        with lock:
+            cached = self.server.workflow_cache
+            if cached is None:
+                result = self._workflow()
+                self.server.workflow_cache = (time.monotonic(), result,
+                                               self.workflow_observations)
+                self.server.workflow_refresh_error = None
+                cached = self.server.workflow_cache
+            elif time.monotonic() - cached[0] >= 5 and not getattr(self.server, 'workflow_refreshing', False):
+                self.server.workflow_refreshing = True
+                generation = getattr(self.server, 'workflow_generation', 0)
+                # The background build must not overwrite observations used by this response.
+                threading.Thread(target=copy(self)._refresh_workflow,
+                                 args=(generation,), daemon=True).start()
+            created, result, observations = deepcopy(cached)
+            self.workflow_snapshot = (created, getattr(self.server, 'workflow_refresh_error', None) is not None)
+        self.workflow_observations = observations
+        return result
+
+    def _refresh_workflow(self, generation):
+        try:
+            result = self._workflow()
+            observations = self.workflow_observations
+        except Exception as exc:
+            with self.server.workflow_lock:
+                if generation == getattr(self.server, 'workflow_generation', 0):
+                    self.server.workflow_refresh_error = exc
+                self.server.workflow_refreshing = False
+            return
+        with self.server.workflow_lock:
+            if generation == getattr(self.server, 'workflow_generation', 0):
+                self.server.workflow_cache = (time.monotonic(), result, observations)
+                self.server.workflow_refresh_error = None
+            self.server.workflow_refreshing = False
+
+    def invalidate_workflow(self):
+        lock = getattr(self.server, 'workflow_lock', None)
+        if lock:
+            with lock:
+                self.server.workflow_generation = getattr(self.server, 'workflow_generation', 0) + 1
+                self.server.workflow_cache = None
 
     def _workflow(self):
         data = self.index()
         jobs = getattr(self.server, 'jobs', None)
         history = jobs.analysis_history() if jobs else {}
+        self.workflow_observations = {}
         counts = Counter()
         offers = []
         holds = []
@@ -211,7 +276,9 @@ class MVPHandler(ControlHandler):
                 counts['active'] += attempts[0]['status'] in {'pending', 'queued', 'running'}
                 job = attempts[0]
                 host = target(lead['websites'][0])[1]
-                saved = observation(jobs.state_dir, job, host)
+                saved = observation(jobs.state_dir, job, host,
+                                    read_dossier=urlsplit(getattr(self, 'path', '')).path != '/crm/preview')
+                self.workflow_observations[(job['id'], host)] = saved
                 if job['status'] == 'succeeded':
                     counts[saved['qualification'] or 'HOLD'] += 1
                     if (saved['qualification'] or 'HOLD') == 'HOLD':
@@ -223,7 +290,8 @@ class MVPHandler(ControlHandler):
                 if not active or not verified(jobs, active):
                     continue
                 job = jobs.get(active['job_id'])
-                saved = observation(jobs.state_dir, job, host)
+                saved = observation(jobs.state_dir, job, host, read_dossier=False)
+                self.workflow_observations[(job['id'], host)] = saved
                 base = job['id'] + '/analysis/sites/row-000002/'
                 try:
                     pdf = read_file(jobs.state_dir, base + 'proposal.pdf', 8_000_000, prefix=5)
@@ -238,7 +306,9 @@ class MVPHandler(ControlHandler):
                 basis.insert(0, 'Основание КП: коммерческая возможность'
                              if saved['reason'] == 'commercial_opportunity'
                              else 'Основание КП: подтверждённое замечание')
-                offers.append(dict(lead=lead, job=job, saved=saved, base=base, basis=basis, latest_status=latest_status))
+                offers.append(dict(lead=lead, job=job, saved=saved, base=base, basis=basis,
+                                   crm_readiness=review.get('control_center', {}).get('crm_readiness'),
+                                   hashes=json.loads(active['hashes']), latest_status=latest_status))
         counts['READY'] = len(offers)
         counts['crm_ready'] = sum(bool(o['lead'].get('phone') or o['lead'].get('email')
                                       or o['saved']['contacts']) for o in offers)
@@ -268,16 +338,21 @@ class MVPHandler(ControlHandler):
         content += '<p>Строк после объединения по домену: ' + str(len(data['leads'])) + ' · READY: ' + str(counts['READY'])
         content += ' · REJECT: ' + str(counts['REJECT']) + ' · HOLD: ' + str(counts['HOLD']) + '</p>'
         content += '<p>' + link('/analysis', 'Вся база организаций') + ' · ' + link('/analysis?' + urlencode(dict(analysis_errors='yes', **({'run': run} if run else {}))), 'Ошибки анализа (' + str(len(errors)) + ')') + '</p>'
+        if getattr(self.server, 'jobs', None):
+            fields = ('<input type="hidden" name="run" value="' + esc(run) + '">' if run else '')
+            fields += '<fieldset><legend>Повторная обработка по сохранённым досье</legend>'
+            for code, label in (('HOLD', 'Требует внимания'), ('REJECT', 'Без предложения'),
+                                ('ERROR', 'Ошибка анализа')):
+                fields += (f'<label><input type="checkbox" name="category" value="{code}"> '
+                           f'{label} ({code})</label> ')
+            content += self.form('/analysis/repass', 'Запустить повторную обработку', fields + '</fieldset>')
         if not errors_only and available:
             content += self.analysis_form('<input type="hidden" name="count" value="200">', 'Проверить все новые (до 200 за раз)')
             content += '<details><summary>Проверить часть новых сайтов</summary>' + self.analysis_form('<label>Количество <input type="number" name="count" min="1" max="200" value="10" required></label>', 'Подготовить проверку') + '</details>'
         records = [r for r in data['leads'] if not errors_only or r['id'] in errors]
-        if errors_only and records:
-            content += self.analysis_form('<input type="hidden" name="retry_errors" value="yes"><input type="hidden" name="all" value="' + ','.join(r['id'] for r in records[:200]) + '">', 'Повторить ошибки (до 200)')
-            content += '<p>Без парсинга и повторения успешных сайтов. Перед запуском будет предпросмотр.</p>'
         if records:
             if errors_only or available or checked:
-                content += self.analysis_form('<input type="hidden" name="retry_errors" value="' + ('yes' if errors_only else 'no') + '">', 'Проверить выбранные', 'analysis-selection')
+                content += self.analysis_form('<input type="hidden" name="retry_errors" value="' + ('yes' if errors_only else 'no') + '">', 'Заново собрать и проверить выбранные' if errors_only else 'Проверить выбранные', 'analysis-selection')
             content += '<div class="table-scroll" tabindex="0" role="region" aria-label="Список организаций"><table><thead><tr><th>Выбор</th><th>Организация</th><th>Сайт</th><th>Статус</th></tr></thead><tbody>'
             for record in records[:200]:
                 badge, report = self.analysis_status(record, history, compact=True)
@@ -351,16 +426,24 @@ class MVPHandler(ControlHandler):
                     totals[saved['qualification'] or 'HOLD'] += 1
                 elif child['status'] in {'failed', 'cancelled'}:
                     totals['ERROR'] += 1
+                elif child['status'] == 'skipped':
+                    totals['skipped'] += 1
             content += '<article class="progress-card" aria-live="polite"><h1>Проверено ' + str(finished) + ' из ' + str(len(children)) + '</h1>'
+            if params.get('repass') or 'repass_sources' in params:
+                content += '<p>Повторная обработка по сохранённым досье. Пропущено: ' + str(totals['skipped']) + '.</p>'
             if active:
-                content += '<p role="status"><span class="activity" aria-hidden="true"></span> Проверяем сайты</p>'
+                activity = 'Обрабатываем досье' if params.get('repass') else 'Проверяем сайты'
+                content += '<p role="status"><span class="activity" aria-hidden="true"></span> ' + activity + '</p>'
+
             content += '<p>Прошло: ' + elapsed + '</p><p>Готово предложений: ' + str(totals['READY']) + ' · Без предложения: ' + str(totals['REJECT']) + ' · Требует внимания: ' + str(totals['HOLD']) + ' · Ошибок / остановлено: ' + str(totals['ERROR']) + '</p>'
             running = [json.loads(c['params'])['domain'] for c in children if c['status'] == 'running']
             content += '<p>' + ('Сейчас проверяются сайты этого задания: ' if len(running) > 1 else 'Сейчас проверяется сайт этого задания: ') + esc(', '.join(running) or ('нет; ожидаем очередь или завершение' if active else 'нет; задание завершено')) + '</p>'
             content += '<p>READY — готово КП · REJECT — без КП · HOLD — требует внимания · ERROR — ошибка / остановлено. Итоги относятся только к этому заданию.</p>'
             for child in children:
                 info = json.loads(child['params'])
-                if child['error']:
+                if child['status'] == 'skipped':
+                    content += '<p>' + esc(info['name']) + ' (' + esc(info['domain']) + '): ' + esc(child['error']) + '</p>'
+                elif child['error']:
                     content += '<p role="status">' + esc(info['domain']) + ': ошибка проверки. Подробности в «Служебном».</p>'
             content += '<p><a class="cta" href="/proposals">Посмотреть готовые предложения →</a></p>'
         if row['error'] and row['status'] == 'succeeded':
@@ -374,6 +457,25 @@ class MVPHandler(ControlHandler):
 
     def html(self, content, status=200):
         path = urlsplit(self.path).path
+        if getattr(self.server, 'maintenance', False):
+            content = ('<p role="alert" style="padding:16px;background:#fff3cd;color:#5c3800;'
+                       'border:2px solid #a15c00"><strong>Режим технического обслуживания</strong><br>'
+                       'Доступен просмотр сохранённых данных. Изменения и запросы к CRM заблокированы; '
+                       'фоновые циклы рассылки и контроля остановлены.</p>') + content
+        snapshot = getattr(self, 'workflow_snapshot', None)
+        if snapshot is not None:
+            created, refresh_failed = snapshot
+            age = max(0, int(time.monotonic() - created))
+            content = f'<p>Возраст снимка данных при загрузке страницы: {age} с.</p>' + content
+            if refresh_failed:
+                content = ('<p role="alert">Фоновое обновление не удалось. Показан последний '
+                           'доступный снимок. Обновите страницу позже.</p>') + content
+        if getattr(self, 'csv_import_form', False):
+            content += ('<article><h2>Импорт CSV</h2><form method="post" action="/collect/import" enctype="multipart/form-data">'
+                '<input type="hidden" name="csrf" value="' + esc(self.server.csrf_token) + '">'
+                '<label>CSV UTF-8, до 2 МБ, до 2000 строк <input type="file" name="csv" accept=".csv,text/csv" required></label>'
+                '<p>CSV с name, website, email, phone и исходными метаданными. Несколько email и телефонов разделяйте |. Импорт не запускает аудит.</p>'
+                '<button type="submit">Импортировать CSV</button></form></article>')
         jobs = getattr(self.server, 'jobs', None)
         if status == 200 and path == '/collect' and jobs:
             latest = next((j for j in jobs.list() if j['kind'] == 'parser-v3'), None)
@@ -411,15 +513,62 @@ class MVPHandler(ControlHandler):
         return select_networks(rows, state)
 
     @staticmethod
-    def local_history(path, lock_path):
-        with lock_path.open('r') as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            if path.stat().st_size > 8_000_000:
+    def read_history_snapshot(path):
+        with path.open('rb') as stream:
+            stat = os.fstat(stream.fileno())
+            raw = stream.read(8_000_001)
+            if len(raw) > 8_000_000:
                 raise ValueError('History too large')
-            state = json.loads(path.read_text())
+            state = json.loads(raw.decode('utf-8'))
         if not isinstance(state, dict) or any(not isinstance(v, dict) for v in state.values()):
             raise ValueError('Invalid history')
-        return state
+        return state, stat.st_mtime
+
+    def local_history(self, path, lock_path):
+        with lock_path.open('r') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return self.read_history_snapshot(path)[0]
+
+    def mailing_history(self, directory):
+        queue = directory / 'mailing.json'
+        archive = directory / 'mailing-archive.json'
+        try:
+            lock = (directory / 'mailing.lock').open('r')
+        except FileNotFoundError:
+            if queue.exists() or archive.exists():
+                raise
+            return {}, None, False
+        with lock:
+            busy = False
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                busy = True
+            # Atomic replacement keeps the opened queue intact while the cycle writes.
+            # Read the queue first because cycle removes rows already in the archive.
+            try:
+                current, saved_at = self.read_history_snapshot(queue)
+            except FileNotFoundError:
+                if busy:
+                    raise
+                current, saved_at = {}, None
+            try:
+                observed, _ = self.read_history_snapshot(archive)
+            except FileNotFoundError:
+                observed = {}
+            observed.update(current)
+            return observed, saved_at, busy
+
+    @staticmethod
+    def crm_snapshot_status(availability):
+        saved_at = availability.get('mailing_saved_at')
+        if saved_at is None:
+            return ''
+        age = max(0, int(time.time() - saved_at))
+        message = f'Возраст сохранённого снимка очереди CRM: {age} с.'
+        if availability['mailing_busy']:
+            message += ' Идёт фоновая сверка или обновление очереди.'
+        return '<p role="status">' + message + '</p>'
 
     def crm_history(self):
         directory = Path.home() / '.local/state/lexradar'
@@ -431,40 +580,26 @@ class MVPHandler(ControlHandler):
         return state
 
     @staticmethod
-    def crm_remaining_ids(offers, networks, prepared, root):
+    def crm_remaining_ids(offers, networks, prepared):
         from src.lexradar.crm_networks import network_keys
-        from src.lexradar import crm_prepare
-        from src.lexradar import espo_export as espo
+        from src.lexradar import crm_prepare as crm
         prepared = dict(prepared)
         for offer in offers:
             lead = offer['lead']
             source = 'web-account-' + lead['id']
+            snapshot = offer.get('crm_readiness') or {}
             entry = prepared.get(source, {})
             result = entry.get('result', {})
-            # Only a pre-write identity HOLD can be reconsidered; pending steps remain blocking.
-            if (result.get('status') != 'HOLD_IDENTITY' or entry.get('steps') != {}
-                    or source + ':draft' in prepared
-                    or any(entry.get(k) or result.get(k) for k in
-                           ('account_id', 'document_id', 'email_id', 'draft_error', 'draft_failure'))
-                    or any(m.get('document_id') or m.get('attachment_id')
-                           for m in result.get('materials', []))):
-                continue
-            try:
-                row = dict(id=source, company_name=lead['name'], website=lead['websites'][0],
-                           pdf_path=offer['base'] + 'proposal.pdf', dossier=offer['base'] + 'dossier',
-                           letter_text='Account only: подтверждённый READY из Control Center')
-                row['pdf_sha256'] = crm_prepare.digest(read_file(root, row['pdf_path'], 8_000_000))
-                items = crm_prepare.materials(row, root)
-                binding = dict(host=espo.website_domain(row['website']), company=row['company_name'],
-                               materials=[{k: v for k, v in item.items() if k != 'data'} for item in items],
-                               letter=row['letter_text'])
-                if entry.get('binding') != crm_prepare.digest(json.dumps(
-                        binding, sort_keys=True, ensure_ascii=False).encode()):
-                    continue
-                crm_prepare.identify(row, root, entry, clinic_account=True)
-            except (espo.Hold, OSError, ValueError, KeyError, TypeError):
-                continue
-            del prepared[source]
+            # Only a pre-write identity HOLD with the same verified binding can be reconsidered.
+            if (result.get('status') == 'HOLD_IDENTITY' and entry.get('steps') == {}
+                    and source + ':draft' not in prepared and snapshot.get('identity')
+                    and not any(entry.get(k) or result.get(k) for k in
+                                ('account_id', 'document_id', 'email_id', 'draft_error', 'draft_failure'))
+                    and not any(m.get('document_id') or m.get('attachment_id')
+                                for m in result.get('materials', []))):
+                row = dict(website=lead['websites'][0], company_name=lead['name'], letter_text=crm.WEB_LETTER)
+                if entry.get('binding') == crm.binding_key(row, snapshot['materials']):
+                    del prepared[source]
         used = set()
         for entry in prepared.values():
             for binding in [entry.get('network'), entry.get('binding')] + entry.get('previous_bindings', []):
@@ -480,11 +615,7 @@ class MVPHandler(ControlHandler):
     def crm_availability(self, data):
         prepared = self.crm_history()
         directory = self.server.jobs.state_dir
-        observed = {}
-        for name in ('mailing-archive.json', 'mailing.json'):
-            path = directory / name
-            if path.exists():
-                observed.update(self.local_history(path, directory / 'mailing.lock'))
+        observed, mailing_saved_at, mailing_busy = self.mailing_history(directory)
         # Saved queue bindings also prevent a new transfer after journal changes.
         for eid, row in observed.items():
             prepared['mailing:' + eid] = dict(row, binding=dict(
@@ -493,12 +624,27 @@ class MVPHandler(ControlHandler):
             if source:
                 prepared.setdefault(source, row)
         networks = self.network_selection(data, prepared)
-        remaining = self.crm_remaining_ids(data['offers'], networks, prepared, directory.resolve())
+        remaining = self.crm_remaining_ids(data['offers'], networks, prepared)
+        from src.lexradar import crm_prepare as crm
+        retry, completed = {}, set()
         transferred, sent, accounts = set(), set(), set()
         for offer in data['offers']:
             lead = offer['lead']
             source = 'web-account-' + lead['id']
             host = domain(lead['websites'][0])
+            entry = prepared.get(source, {})
+            snapshot = offer.get('crm_readiness') or {}
+            if entry.get('result', {}).get('status') in {'DRAFT_VERIFIED', 'DOCUMENT_VERIFIED_NO_DRAFT'}:
+                completed.add(lead['id'])
+            elif entry and snapshot.get('materials') and not snapshot.get('identity_error'):
+                row = dict(website=lead['websites'][0], company_name=lead['name'], letter_text=crm.WEB_LETTER)
+                draft = prepared.get(source + ':draft', {})
+                stage = crm.web_retry_stage(entry, draft)
+                network = networks[source]
+                bound_email = entry.get('draft_contact', entry.get('network', {}).get('email', ''))
+                if (stage and network['status'] == 'REPRESENTATIVE' and network['email'] == bound_email
+                        and entry.get('binding') == crm.binding_key(row, snapshot['materials'])):
+                    retry[lead['id']] = stage
             for key, entry in prepared.items():
                 binding = entry.get('network') or entry.get('binding') or {}
                 result = entry.get('result', {})
@@ -523,7 +669,9 @@ class MVPHandler(ControlHandler):
                     row = json.loads(raw)
                     if row.get('account_id') in accounts and row.get('date_sent'):
                         sent.add(row['account_id'])
-        return dict(networks=networks, remaining=remaining, transferred=len(transferred), sent=len(sent))
+        return dict(networks=networks, remaining=remaining, retry=retry, completed=completed,
+                    transferred=len(transferred), sent=len(sent),
+                    mailing_saved_at=mailing_saved_at, mailing_busy=mailing_busy)
 
     def holds_page(self):
         data, _, counts = self.workflow()
@@ -601,6 +749,25 @@ countHolds();
         finally:
             self.followup_nonce = None
 
+    def start_repass(self, values):
+        categories = set(values.get('category', []))
+        runs = values.get('run', [])
+        jobs = getattr(self.server, 'jobs', None)
+        try:
+            if (not jobs or values.get('confirm') != ['yes']
+                    or not categories or categories - {'HOLD', 'REJECT', 'ERROR'}
+                    or len(runs) > 1 or set(values) - {'csrf', 'confirm', 'category', 'run'}):
+                raise ValueError('Выберите категории и подтвердите повторную обработку')
+            self.path = '/analysis' + ('?' + urlencode({'run': runs[0]}) if runs else '')
+            identifier = jobs.submit_repass(self.index()['leads'], categories)
+        except ValueError as exc:
+            self.html('<p>' + esc(exc) + '</p><p>' + link('/analysis', 'Вернуться к проверке сайтов') + '</p>', 400)
+            return
+        self.send_response(303)
+        self.send_header('Location', '/jobs/' + identifier)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def retry_holds(self, values):
         back = '<p>' + link('/holds', 'Вернуться к HOLD') + '</p>'
         try:
@@ -658,24 +825,27 @@ countHolds();
             availability = self.crm_availability(data)
             networks = availability['networks']
             remaining_ids = availability['remaining']
+            retry_ids = availability.get('retry', {})
             remaining_count = len(remaining_ids)
+            content += self.crm_snapshot_status(availability)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
             networks, remaining_ids = {}, []
+            retry_ids = {}
             remaining_count = '—'
             content += '<p role="status">История CRM недоступна; выбор заблокирован до сверки.</p>'
         offers = [o for o in data['offers']
-                  if (historical or o['lead']['id'] in remaining_ids)
+                  if (historical or o['lead']['id'] in remaining_ids or o['lead']['id'] in retry_ids)
                   and (not run or any(m.get('run_id') == run for m in o['lead'].get('members', [o['lead']])))]
-        new_ids = [o['lead']['id'] for o in offers if o['lead']['id'] in remaining_ids]
+        new_ids = [o['lead']['id'] for o in offers if o['lead']['id'] in remaining_ids or o['lead']['id'] in retry_ids]
         content += '<p>Ожидают новой передачи по локальной истории: ' + str(remaining_count) + '. Показано КП: ' + str(len(offers)) + '.</p>'
         limit = params.get('select', [''])[0]
         selected = set(new_ids if limit == 'remaining' else new_ids if limit == 'all' else new_ids[:int(limit)] if limit in {'10', '20', '30'} else [])
-        content += '<p>Доступно для новой передачи в этом списке: ' + str(len(new_ids)) + '. Исключены прежние попытки, Account/Document/Email, HOLD и дубли сетей. Отсутствие записи не доказывает отсутствие организации в CRM; при подтверждении сохраняются штатные проверки дублей.</p>'
+        content += '<p>Доступно для передачи или безопасного продолжения: ' + str(len(new_ids)) + '. При подтверждении выполняются проверки дублей в CRM.</p>'
         content += '<form method="get" action="/proposals"><input type="hidden" name="run" value="' + esc(run) + '">' + ('<input type="hidden" name="view" value="history">' if historical else '')
-        for value, label in [('10', 'Выбрать первые 10'), ('20', 'Выбрать первые 20'), ('30', 'Выбрать первые 30'), ('all', 'Выбрать все новые')]:
+        for value, label in [('10', 'Выбрать первые 10'), ('20', 'Выбрать первые 20'), ('30', 'Выбрать первые 30'), ('all', 'Выбрать все доступные')]:
             content += '<button name="select" value="' + value + '"' + ('' if new_ids else ' disabled') + '>' + label + '</button>'
         content += '</form><p role="status">Отмечено быстрым выбором: ' + str(len(selected)) + '. Галочки можно изменить перед передачей.</p>'
-        content += '<form method="get" action="/crm/preview" id="crm-selection"><button>Передать выбранные в CRM →</button></form>'
+        content += '<form method="post" action="/crm/preview" id="crm-selection"><input type="hidden" name="csrf" value="' + esc(self.server.csrf_token) + '"><input type="hidden" name="stage" value="preview"><button>Передать выбранные в CRM →</button></form>'
         excluded = sum(networks.get('web-account-' + o['lead']['id'], {}).get('status') == 'DUPLICATE_NETWORK' for o in offers)
         content += '<p>Исключено филиалов из CRM-выбора в показанных КП: <strong>' + str(excluded) + '</strong>. Аудиты и КП сохранены.</p>'
         content += '<div class="table-scroll" tabindex="0" role="region" aria-label="Список организаций"><table><thead><tr><th>№</th><th>CRM</th><th>Включить в рассылку</th><th>Организация</th><th>Сайт</th><th>Контакт</th><th>Основание КП</th><th>Статус</th><th>Дата КП (UTC)</th><th>КП</th></tr></thead><tbody>'
@@ -683,7 +853,8 @@ countHolds();
             lead = offer['lead']
             network = networks.get('web-account-' + lead['id'], {})
             contact = network.get('email') or lead.get('phone') or ''
-            content += '<tr><td>' + str(number) + '</td><td><input form="crm-selection" type="checkbox" name="lead" value="' + esc(lead['id']) + '" aria-label="Выбрать ' + esc(lead['name']) + '"' + (' checked' if lead['id'] in selected else '') + ('' if lead['id'] in remaining_ids else ' disabled') + '></td>'
+            content += '<tr><td>' + str(number) + '</td><td><input form="crm-selection" type="checkbox" name="lead" value="' + esc(lead['id']) + '" aria-label="Выбрать ' + esc(lead['name']) + '"' + (' checked' if lead['id'] in selected else '') + ('' if lead['id'] in remaining_ids or lead['id'] in retry_ids else ' disabled') + '>'
+            content += ('<br>Можно продолжить' if lead['id'] in retry_ids else '') + '</td>'
             content += '<td><label><input form="crm-selection" type="checkbox" name="mailing" value="' + esc(lead['id']) + '" checked> Включить в рассылку</label></td>'
             content += '<td>' + link('/organizations/' + lead['id'], lead['name']) + '</td><td>' + link(lead['websites'][0], target(lead['websites'][0])[1]) + '</td><td>' + esc(contact or 'Не указан') + '</td>'
             content += '<td>' + '<br>'.join(esc(b) for b in offer['basis']) + '</td><td><span class="qualification ready">READY</span>' + (('<br>Последний анализ: ' + esc(offer['latest_status'])) if offer['latest_status'] != 'READY' else '') + '</td><td>' + esc(offer['job']['ended'] or offer['job']['created']) + '</td><td><a class="cta" href="/proposal-files/' + offer['job']['id'] + '/pdf">Открыть КП</a>'
@@ -691,8 +862,9 @@ countHolds();
             content += '<br>' + link('/proposal-files/' + offer['job']['id'] + '/html', 'HTML') + '</td></tr>'
         self.html(content + '</tbody></table></div><p>' + link('/analysis', '← Проверка сайтов') + ' · ' + link('/crm', '4. Передать в CRM →') + '</p>')
 
-    def crm_selection_preview(self):
-        params = parse_qs(urlsplit(self.path).query)
+    def crm_selection_preview(self, params=None):
+        if params is None:
+            params = parse_qs(urlsplit(self.path).query)
         selected = set(params.get('lead', []))
         mailing = set(params.get('mailing', [])) & selected
         content = '<h1>Передача готовых КП в CRM</h1>'
@@ -704,15 +876,19 @@ countHolds();
         data = self.workflow()[0]
         try:
             availability = self.crm_availability(data)
-            networks = availability['networks']
-            remaining_ids = availability['remaining']
+            eligible = set(availability['remaining']) | availability.get('retry', {}).keys()
+            completed = selected & availability.get('completed', set())
+            content += self.crm_snapshot_status(availability)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
-            networks, remaining_ids = {}, []
-        offers = [o for o in data['offers'] if o['lead']['id'] in selected
-                  and o['lead']['id'] in remaining_ids]
+            eligible, completed = set(), set()
+            content += '<p role="status">История CRM недоступна; выбор заблокирован до сверки.</p>'
+        available = selected & eligible
+        offers = [o for o in data['offers'] if o['lead']['id'] in available]
         content += '<p>Выбрано организаций: ' + str(len(selected)) + '. Доступно READY с КП: ' + str(len(offers)) + '.</p>'
-        if len(offers) != len(selected):
-            content += '<p>Часть предложений уже передана, имеет прежнюю попытку/HOLD либо недоступна для новой передачи. Вернитесь к списку и проверьте выбор.</p>'
+        if completed:
+            content += '<p>Ранее завершено, будет пропущено: ' + str(len(completed)) + '.</p>'
+        if len(offers) + len(completed) != len(selected):
+            content += '<p>Часть предложений недоступна или требует ручной сверки. Проверьте выбор.</p>'
         for offer in offers:
             lead = offer['lead']
             contacts = list(dict.fromkeys(c for c in [lead.get('email'), lead.get('phone')]
@@ -722,15 +898,42 @@ countHolds();
             content += esc(', '.join(contacts) if contacts else 'Не указаны — требуется проверка') + '</p><p>Автоматическая рассылка: ' + ('включить при подтверждённом основании' if lead['id'] in mailing else 'исключена оператором') + '</p><p>'
             content += link('/proposal-files/' + offer['job']['id'] + '/pdf', 'Открыть КП (PDF)') + ' · '
             content += link('/proposal-files/' + offer['job']['id'] + '/html', 'Открыть КП (HTML)') + '</p></article>'
-        if len(offers) == len(selected) and all(o['lead'].get('email') or o['lead'].get('phone')
-                                               or o['saved']['contacts'] for o in offers):
-            fields = ''.join('<input type="hidden" name="lead" value="' + esc(o['lead']['id']) + '">' for o in offers)
+        if offers and len(offers) + len(completed) == len(selected) and all(
+                o['lead'].get('email') or o['lead'].get('phone') or o['saved']['contacts'] for o in offers):
+            fields = ''.join('<input type="hidden" name="lead" value="' + esc(lead_id) + '">' for lead_id in sorted(selected))
             fields += ''.join('<input type="hidden" name="mailing" value="' + esc(lead_id) + '">' for lead_id in sorted(mailing))
             content += self.form('/crm/preview', 'Передать КП в CRM', fields, confirm=False)
+            self.followup_nonce = secrets.token_urlsafe(24)
+            content += '<p id="crm-start" role="status" hidden></p><script nonce="' + self.followup_nonce + '''">
+const form = document.querySelector('form[action="/crm/preview"]');
+const status = document.getElementById('crm-start');
+const button = form.querySelector('button');
+window.addEventListener('pageshow', () => {
+    button.disabled = false;
+    status.hidden = true;
+});
+form.addEventListener('submit', () => {
+    button.disabled = true;
+    status.textContent = 'Подготовка к передаче. Обработано 0 из ''' + str(len(offers)) + '''.';
+    status.hidden = false;
+});
+</script>'''
         self.html(content + '<p>Передача не подтверждает согласие получателя на рекламную отправку. Без отдельного подтверждённого основания отправка заблокирована.</p>' + back)
 
     def do_POST(self):
-        if urlsplit(self.path).path not in {'/crm/preview', '/followup/action', '/followup/tasks', '/followup/plan', '/holds/retry', '/mailing'}:
+        if getattr(self.server, 'maintenance', False) and urlsplit(self.path).path != '/refresh':
+            self.respond_json(503, {'error': 'maintenance_mode'})
+            return
+        self.invalidate_workflow()
+        try:
+            return self._do_POST()
+        finally:
+            self.invalidate_workflow()
+
+    def _do_POST(self):
+        if urlsplit(self.path).path == '/collect/import':
+            return self.import_csv_page()
+        if urlsplit(self.path).path not in {'/crm/preview', '/followup/action', '/followup/tasks', '/followup/plan', '/holds/retry', '/mailing', '/analysis/repass'}:
             return super().do_POST()
         if not self.valid_local_request():
             self.reject_post(403, 'local_host_required', 'invalid_host')
@@ -741,14 +944,16 @@ countHolds();
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if (not 0 < length <= 16384 or self.headers.get('Transfer-Encoding')
+            crm_form = urlsplit(self.path).path == '/crm/preview'
+            if (not 0 < length <= (4_000_000 if crm_form else 16384) or self.headers.get('Transfer-Encoding')
                     or len(self.headers.get_all('Content-Length', [])) != 1
                     or self.headers.get('Content-Type', '').split(';')[0] != 'application/x-www-form-urlencoded'):
                 raise ValueError('Invalid headers')
             raw = self.rfile.read(length)
             if len(raw) != length:
                 raise ValueError('Incomplete body')
-            values = parse_qs(raw.decode('utf-8'), strict_parsing=True, max_num_fields=220)
+            values = parse_qs(raw.decode('utf-8'), strict_parsing=True,
+                              max_num_fields=40004 if crm_form else 220)
         except (ValueError, UnicodeError):
             self.reject_post(400, 'invalid_form', 'invalid_body_or_headers')
             return
@@ -823,6 +1028,8 @@ countHolds();
                 return
             self.mailing_page('Расписание сохранено. Оно применяется только к будущим назначениям.')
             return
+        if urlsplit(self.path).path == '/analysis/repass':
+            return self.start_repass(values)
         if urlsplit(self.path).path == '/holds/retry':
             self.retry_holds(values)
             return
@@ -851,92 +1058,181 @@ countHolds();
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if values.get('stage') == ['preview']:
+            if set(values) - {'csrf', 'stage', 'lead', 'mailing'}:
+                self.reject_post(400, 'invalid_form', 'invalid_preview_fields')
+                return
+            self.crm_selection_preview(values)
+            return
         if values.get('stage', ['account']) not in (['account'], ['draft'], ['draft_batch']):
             self.reject_post(400, 'invalid_form', 'invalid_stage')
             return
         selected = set(values.get('lead', []))
+        with self.crm_batch_lock:
+            return self.start_crm_batch(values, selected)
+
+    crm_batch_lock = threading.Lock()
+
+    def start_crm_batch(self, values, selected):
+        jobs = getattr(self.server, 'crm_batches', {})
+        for job_id, job in jobs.items():
+            if not job['finished']:
+                url = '/crm/batch/' + job_id
+                if selected != job['selected']:
+                    return self.html('<h1>Передача уже идёт</h1><p>' + link(url, 'Открыть прогресс') + '</p>', 409)
+                return self.redirect_crm_batch(url)
+
         data = self.workflow()[0]
         try:
             availability = self.crm_availability(data)
+            if availability.get('mailing_busy'):
+                return self.html('<h1>Очередь CRM обновляется</h1><p>Дождитесь завершения сверки и повторите подтверждение.</p>'
+                                 + link('/proposals', 'Вернуться к готовым предложениям'), 409)
             networks = availability['networks']
-            remaining_ids = availability['remaining']
+            retry = availability.get('retry', {})
+            eligible = set(availability['remaining']) | retry.keys()
+            completed = selected & availability.get('completed', set())
         except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
-            networks, remaining_ids = {}, []
-        offers = [o for o in data['offers'] if o['lead']['id'] in selected
-                  and o['lead']['id'] in remaining_ids]
+            networks, retry, eligible, completed = {}, {}, set(), set()
+        pending = selected - completed
+        available = pending & eligible
+        offers = [o for o in data['offers'] if o['lead']['id'] in available]
         back = '<p>' + link('/proposals', '← Вернуться к выбору готовых предложений') + '</p>'
-        if not selected or len(offers) != len(selected) or any(
+        if not selected or len(offers) != len(pending) or any(
                 not (o['lead'].get('email') or o['lead'].get('phone') or o['saved']['contacts']) for o in offers):
-            self.html('<h1>Подтверждение отклонено</h1><p>Выбор пуст или предложения уже переданы, имеют прежнюю попытку/HOLD либо недоступны для новой передачи. Проверьте выбор.</p>' + back, 400)
-            return
-        mailing = set(values.get('mailing', [])) & selected
+            return self.html('<h1>Подтверждение отклонено</h1><p>Проверьте выбор. Для части КП может требоваться ручная сверка.</p>' + back, 400)
+        mailing = set(values.get('mailing', [])) & pending
+        job_id = secrets.token_urlsafe(24)
+        job = dict(selected=selected, total=len(offers), skipped=len(completed), articles=[],
+                   current='', finished=False, failed=False)
+        # shortcut: progress is process-local; durable CRM steps survive a service restart.
+        self.server.crm_batches = {**dict(list(jobs.items())[-9:]), job_id: job}
+        drafts = values.get('stage') in (['draft_batch'], ['draft'])
+        threading.Thread(target=self.run_crm_batch, args=(job, offers, networks, retry, mailing, drafts),
+                         daemon=True).start()
+        return self.redirect_crm_batch('/crm/batch/' + job_id)
+
+    def redirect_crm_batch(self, url):
+        self.send_response(303)
+        self.send_header('Location', url)
+        self.write_response(b'', 'text/plain')
+
+    @staticmethod
+    def crm_batch_reason(error):
+        http_error = re.match(r'CRM HTTP (\d{3}):', error)
+        if http_error:
+            return f'CRM вернула ошибку HTTP {http_error[1]}. Сверьте операцию в полном протоколе.'
+        reasons = (
+            (('CRM connection failed', 'CRM invalid JSON', 'API redirect refused'),
+             'Не удалось получить корректный ответ от CRM. Сверьте результат операции перед повтором.'),
+            (('ESPO_API_KEY',), 'Отсутствует ключ доступа к CRM.'),
+            (('CRM readiness', 'Invalid saved CRM readiness', 'Saved identity evidence', 'Saved page',
+              'Saved document', 'Dossier', 'Reviewed document', 'Invalid saved'),
+             'Проверьте сохранённые материалы и данные организации.'),
+            (('Ambiguous Account', 'Account identity conflict', 'Account binding', 'Saved Account',
+              'Draft Account binding', 'Network representative', 'DUPLICATE_NETWORK'),
+             'Требуется сверить организацию или представителя сети с карточками в CRM.'),
+            (('Existing Account Email', 'Existing human-readable Email', 'Legacy draft attempt',
+              'Previous draft failure', 'Uncertain', 'Ambiguous recovery'),
+             'Проверьте, какие записи и вложения уже есть в CRM, перед повторной передачей.'),
+            (('Existing documents', 'Incomplete Account documents'), 'Сверьте существующие документы организации в CRM.'),
+            (('PDF', 'Invalid PDF', 'Document', 'Uploaded PDF', 'Email PDF', 'Saved Email Attachment',
+              'Email attachment'), 'Проверьте PDF, его связь с организацией и вложение черновика.'),
+            (('Missing ', 'Invalid website', 'Invalid single email', 'Confirmed email changed'),
+             'Проверьте обязательные данные организации, сайт и адрес получателя.'),
+            (('Manifest changed', 'Stable ID', 'Clinic display name changed'),
+             'Данные КП отличаются от сохранённой передачи. Требуется сверка журнала.'),
+            (('Personalized subject', 'Approved subject'), 'Тема письма превышает допустимую длину.'),
+            (('Template', 'Fill template', 'Resume saved presentation'), 'Проверьте шаблон письма и состояние сохранённого обновления.'),
+            (('Email Draft', 'Email scheduled', 'CRM verification', 'Saved CRM record', 'Account contact'),
+             'Данные в CRM не прошли проверку. Сверьте сохранённые записи.'),
+            (('Local/API failure',), 'Ошибка чтения данных или запроса к CRM. Сверьте журнал перед повтором.'),
+        )
+        return next((reason for prefixes, reason in reasons if error.startswith(prefixes)),
+                    'Подготовка остановлена. Техническая причина указана в полном протоколе.')
+
+    def crm_batch_page(self, job_id):
+        job = getattr(self.server, 'crm_batches', {}).get(job_id)
+        if job is None:
+            return self.html('<h1>Экран партии недоступен</h1><p>'
+                             + link('/proposals', 'Открыть журнал готовых КП') + '</p>', 404)
+        finished = job['finished']
+        articles = list(job['articles'])
+        counts = Counter(status for status, _, _, _ in articles)
+        total = job['total']
+        percent = len(articles) * 100 // total if total else 100
+        label = 'Прервано' if job['failed'] else 'Завершено' if finished else 'Подготовка'
+        if not finished:
+            self.refresh_seconds = 2
+        content = (f'<h1>{"Итоги передачи КП в CRM" if finished else "Подготовка CRM"}</h1>'
+                   f'<p role="status">{label}. Всего обработано {len(articles)} из {total}. '
+                   f'Успешно: {counts["success"]} · HOLD: {counts["hold"]} · ERROR: {counts["error"]}. '
+                   f'Ранее завершено: {job["skipped"]}.</p>')
+        if not finished:
+            content += (f'<progress aria-label="Выполнение подготовки CRM" max="100" value="{percent}"></progress>'
+                        '<p>' + ('Сейчас: ' + esc(job['current']) if job['current'] else 'Подготовка к передаче…') + '</p>')
+        if job['failed']:
+            content += '<p>Завершённые операции сохранены в журнале. Доступные для продолжения КП показаны в списке.</p>'
+        if finished:
+            operations = Counter(operation for _, _, _, operations in articles for operation in operations)
+            content += (f'<p>Создано организаций: {operations["Account"]} · Передано PDF: {operations["pdf"]} · '
+                        f'Создано черновиков писем: {operations["Email"]} · Без черновика: {operations["no_draft"]}.</p>')
+            problems = ''.join(detail for status, _, detail, _ in articles if status != 'success')
+            if problems:
+                content += '<h2>Требуют внимания</h2><ul>' + problems + '</ul>'
+            content += '<details><summary>Полный протокол передачи</summary>'
+            content += ''.join(article for _, article, _, _ in articles) + '</details>'
+        content += '<div class="grid"><form action="/proposals"><button>Вернуться к готовым предложениям</button></form>'
+        if finished:
+            content += '<form action="/mailing"><button>Перейти к рассылке</button></form>'
+        self.html(content + '</div>')
+
+    def run_crm_batch(self, job, offers, networks, retry, mailing, drafts):
         try:
-            self.server.mailing.select(selected, mailing)
-        except (OSError, ValueError, TypeError):
-            self.html('<h1>Подготовка остановлена</h1><p>Не удалось сохранить выбор рассылки; повторите после сверки журнала.</p>' + back, 400)
-            return
+            if offers:
+                self.server.mailing.select({o['lead']['id'] for o in offers}, mailing)
+                self.prepare_crm_offers(job, offers, networks, retry, mailing, drafts)
+        except Exception as exc:
+            job['failed'] = True
+            self.log_error('CRM batch interrupted: %s', type(exc).__name__)
+        finally:
+            self.invalidate_workflow()
+            job['finished'] = True
+
+    def prepare_crm_offers(self, job, offers, networks, retry, mailing, drafts):
         from src.lexradar import crm_prepare
+        from control_offers import current_offer, verified
         from src.lexradar import espo_export as espo
         root = self.server.jobs.state_dir.resolve()
-        batch = values.get('stage', ['account']) != ['draft']
-        drafts = values.get('stage') in (['draft_batch'], ['draft'])
         journal = Path.home() / '.local/state/lexradar/crm-prepare.json'
-        if values.get('stage') == ['draft_batch']:
-            try:
-                state = json.loads(journal.read_text())
-                offers = [o for o in offers if state.get('web-account-' + o['lead']['id'], {}).get('result', {}).get('status') == 'ACCOUNT_VERIFIED']
-            except (OSError, ValueError, AttributeError):
-                self.html('<h1>Подготовка остановлена</h1><p>Не удалось прочитать журнал CRM; требуется сверка.</p>' + back, 400)
-                return
-        content = '<h1>Результат подготовки CRM</h1>'
-        counts = Counter()
-        if batch:
-            nonce = secrets.token_urlsafe(24)
-
-            def progress_update(done, finished=False):
-                percent = done * 100 // len(offers) if offers else 100
-                text = ('Завершено' if finished else 'Подготовка') + ': обработано ' + str(done) + ' из ' + str(len(offers))
-                text += '. Успешных: ' + str(counts['success']) + ' · HOLD: ' + str(counts['hold']) + ' · Ошибок: ' + str(counts['error']) + ' · ' + str(percent) + '%'
-                return ('<script nonce="' + nonce + '">document.getElementById("crm-progress-text").textContent='
-                        + json.dumps(text) + ';document.getElementById("crm-progress-bar").value='
-                        + str(percent) + ';</script>')
-
-            content += ('<div style="position:sticky;top:0;z-index:10;background:#fff;padding:16px;border:1px solid #E5E7EB;border-radius:12px">'
-                        '<p id="crm-progress-text" role="status" aria-live="polite">Подготовка: обработано 0 из ' + str(len(offers))
-                        + '. Успешных: 0 · HOLD: 0 · Ошибок: 0 · 0%</p>'
-                        '<progress id="crm-progress-bar" aria-label="Выполнение подготовки CRM" max="100" value="0" style="width:100%"></progress></div>')
-            page = organization_page(content + '<p>Пакетная подготовка: ' + str(len(offers)) + ' Account. Черновики с галочкой «Включить в рассылку» попадут в очередь; без разрешения отправка заблокирована. Не закрывайте страницу до завершения.</p><!--progress-->')
-            head, tail = page.split('<!--progress-->')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Connection', 'close')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Referrer-Policy', 'same-origin')
-            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-            self.end_headers()
-            self.close_connection = True
-            self.wfile.write(head.encode('utf-8'))
-            self.wfile.flush()
-        for number, offer in enumerate(offers, 1):
+        for offer in offers:
             lead = offer['lead']
-            if batch:
-                self.wfile.write(('<p role="status">Обработано ' + str(number - 1) + ' из ' + str(len(offers)) + '. Сейчас: ' + esc(lead['name']) + '</p>').encode('utf-8'))
-                self.wfile.flush()
+            job['current'] = lead['name']
+            operations = set()
+            reason = ''
             try:
-                pdf = read_file(root, offer['base'] + 'proposal.pdf', 8_000_000)
                 row = {'id': 'web-account-' + lead['id'], 'company_name': lead['name'],
                        'website': lead['websites'][0], 'pdf_path': offer['base'] + 'proposal.pdf',
-                       'pdf_sha256': crm_prepare.digest(pdf), 'dossier': offer['base'] + 'dossier',
-                       'letter_text': 'Account only: подтверждённый READY из Control Center'}
+                       'pdf_sha256': offer['hashes']['pdf'], 'crm_readiness': offer.get('crm_readiness'),
+                       'letter_text': crm_prepare.WEB_LETTER}
                 row['email'] = networks['web-account-' + lead['id']]['email']
                 row['recipient_verified'] = bool(row['email'])
-                result = crm_prepare.run(
-                    [row], root, journal,
-                    confirm=True, accounts_only=not drafts, prepare_drafts=drafts)[0]
-                if result['status'] == 'ACCOUNT_VERIFIED':
-                    result = crm_prepare.run(
-                        [row], root, journal, confirm=True, prepare_drafts=True)[0]
+                host = target(row['website'])[1]
+                for prepare_draft in ((True,) if drafts or retry.get(lead['id']) == 'draft' else (False, True)):
+                    active = current_offer(self.server.jobs, host)
+                    if (not active or active['job_id'] != offer['job']['id']
+                            or json.loads(active['hashes']) != offer['hashes']
+                            or not verified(self.server.jobs, active)):
+                        raise ValueError('КП изменилось после выбора')
+                    result = crm_prepare.run([row], root, journal, confirm=True,
+                                             accounts_only=not prepare_draft, prepare_drafts=prepare_draft)[0]
+                    operations.update(result.get('created', ()))
+                    if result.get('pdf_verified'):
+                        operations.add('pdf')
+                    if result['status'] == 'DOCUMENT_VERIFIED_NO_DRAFT':
+                        operations.add('no_draft')
+                    if result['status'] != 'ACCOUNT_VERIFIED':
+                        break
                 if result.get('status') == 'DRAFT_VERIFIED' and result.get('email_id'):
                     try:
                         self.server.mailing.enqueue(result, row)
@@ -964,24 +1260,23 @@ countHolds();
                 if result.get('email_id'):
                     label = 'Открыть проверенный черновик' if result['status'] == 'DRAFT_VERIFIED' else 'Открыть Email для сверки (не подтверждён)'
                     details += link('http://192.168.233.105/#Email/view/' + result['email_id'], label)
-            except (espo.Hold, OSError, ValueError, KeyError, TypeError):
-                result = {'status': 'ERROR', 'errors': [True]}
+                errors = [e['error'] for e in result['errors']]
+                reason = ' '.join(self.crm_batch_reason(error) for error in errors)
+                if errors == ['Local/API failure; inspect journal before retry']:
+                    result['status'] = 'ERROR'
+            except (espo.Hold, OSError, ValueError, KeyError, TypeError) as exc:
+                result = {'status': 'ERROR'}
                 details = ''
                 message = 'Ошибка подготовки CRM; требуется сверка журнала перед повтором.'
-            counts['success' if result['status'] in {'DRAFT_VERIFIED', 'DOCUMENT_VERIFIED_NO_DRAFT'} else 'hold' if result['status'].startswith('HOLD') else 'error'] += 1
+                reason = ('КП изменилось после выбора. Выберите его заново.'
+                          if str(exc) == 'КП изменилось после выбора' else message)
+            status = result['status']
+            outcome = ('success' if status in {'DRAFT_VERIFIED', 'DOCUMENT_VERIFIED_NO_DRAFT'}
+                       else 'hold' if status.startswith('HOLD') or status == 'DUPLICATE_NETWORK' else 'error')
             article = '<article><h2>' + esc(lead['name']) + '</h2><p>' + esc(message) + '</p>' + details + '</article>'
-            if batch:
-                progress = '<p role="status">Обработано ' + str(number) + ' из ' + str(len(offers)) + '. Успешно: ' + str(counts['success']) + ' · HOLD: ' + str(counts['hold']) + ' · Ошибки: ' + str(counts['error']) + '</p>'
-                self.wfile.write((article + progress + progress_update(number)).encode('utf-8'))
-                self.wfile.flush()
-            else:
-                content += article
-        if batch:
-            summary = '<p role="status">Завершено. Успешно: ' + str(counts['success']) + ' · HOLD: ' + str(counts['hold']) + ' · Ошибки: ' + str(counts['error']) + '. Пропущено без ACCOUNT_VERIFIED: ' + str(len(selected) - len(offers)) + '.</p>'
-            self.wfile.write((progress_update(len(offers), finished=True) + summary + '<p>DRAFT_VERIFIED передаётся в очередь только с галочкой «Включить в рассылку». Планирование разрешено только при отдельном документированном разрешении на рекламную отправку.</p>' + back + tail).encode('utf-8'))
-            self.wfile.flush()
-            return
-        self.html(content + '<p>DRAFT_VERIFIED передаётся в очередь только с галочкой «Включить в рассылку». Планирование разрешено только при отдельном документированном разрешении на рекламную отправку.</p>' + back)
+            problem = (f'<li><strong>{esc(lead["name"])}</strong> · {outcome.upper()} · '
+                       f'{esc(reason or crm_status(status))}</li>')
+            job['articles'].append((outcome, article, problem, operations))
 
     def proposal_file(self, path):
         parts = path.split('/')
@@ -1046,7 +1341,7 @@ countHolds();
             content += '<article><h2>' + label + '</h2><strong class="metric">' + str(value) + '</strong></article>'
         content += '</div><p>Всего подготовлено — актуальные сохранённые КП по доменам. ' + link('/proposals?view=history', 'Все подготовленные КП / история') + '</p><p>' + crm_description + '</p>'
         followup = getattr(self.server, 'followup', None)
-        if followup:
+        if followup and not getattr(self.server, 'maintenance', False):
             content += followup.summary_html()
         mailing = getattr(self.server, 'mailing', None)
         if mailing:
@@ -1131,6 +1426,94 @@ countHolds();
         finally:
             self.followup_nonce = None
 
+    def collect_page(self):
+        self.csv_import_form = True
+        try:
+            return super().collect_page()
+        finally:
+            self.csv_import_form = False
+
+    def import_csv_page(self):
+        from email.parser import BytesParser
+        from email.policy import default
+        from control_csv_import import MAX_BYTES, import_csv
+        import csv
+        if not self.valid_local_request() or self.origin_rejection():
+            self.reject_post(403, 'local_host_required', 'invalid_origin_or_host')
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            kind = self.headers.get('Content-Type', '')
+            if (not 0 < length <= MAX_BYTES + 16384 or self.headers.get('Transfer-Encoding')
+                    or len(self.headers.get_all('Content-Length', [])) != 1
+                    or not kind.startswith('multipart/form-data;') or '\r' in kind or '\n' in kind):
+                raise ValueError('Недопустимый размер или формат загрузки')
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError('Загрузка не завершена')
+            message = BytesParser(policy=default).parsebytes(
+                b'Content-Type: ' + kind.encode('ascii') + b'\r\nMIME-Version: 1.0\r\n\r\n' + raw)
+            parts = list(message.iter_parts())
+            if message.defects or len(parts) != 2 or any(p.defects or p.is_multipart() for p in parts):
+                raise ValueError('Некорректная форма загрузки')
+            fields = {p.get_param('name', header='content-disposition'): p for p in parts}
+            if set(fields) != {'csrf', 'csv'}:
+                raise ValueError('Некорректные поля формы')
+            token = fields['csrf'].get_payload(decode=True)
+            if not token or not hmac.compare_digest(token, self.server.csrf_token.encode()):
+                self.reject_post(403, 'csrf_invalid', 'csv_csrf_invalid')
+                return
+            def snapshot():
+                data = self.index()
+                jobs = getattr(self.server, 'jobs', None)
+                known = set(data.get('existing_domains', ()))
+                if jobs:
+                    known.update(key[1] for key in jobs.analysis_history())
+                from control_csv_import import complete_domains
+                roots = [(self.server.results_dir, True), (self.server.parser_dir, False),
+                         (self.server.state_dir / 'csv-imports', False)]
+                if jobs:
+                    roots.extend((jobs.state_dir / job['id'], False) for job in jobs.list()
+                                 if job['kind'] == 'parser-v3' and job['status'] == 'succeeded')
+                known.update(complete_domains(roots))
+                return {**data, 'existing_domains': known, 'domain_index_complete': True}
+            added, skipped, errors = import_csv(fields['csv'].get_payload(decode=True),
+                self.server.state_dir / 'csv-imports', snapshot)
+            self.html('<h1>Импорт CSV</h1><p>Обработано: ' + str(added + skipped + len(errors))
+                + ' · Добавлено: ' + str(added) + ' · Дубликаты: '
+                + str(skipped) + ' · Ошибки: ' + str(len(errors)) + '</p>'
+                + ('<p>Ошибки в строках: ' + ', '.join(map(str, errors[:30])) + '</p>' if errors else '')
+                + link('/organizations', 'Открыть организации') + ' · ' + link('/analysis', 'Перейти к анализу'))
+        except (ValueError, UnicodeError, OSError, csv.Error) as exc:
+            self.log_error('CSV import failed: %s: %r', type(exc).__name__, str(exc))
+            safe_reasons = {
+                'Недопустимый размер или формат загрузки', 'Загрузка не завершена',
+                'Некорректная форма загрузки', 'Некорректные поля формы',
+                'CSV должен быть непустым и не больше 2 МБ',
+                'Некорректные или повторяющиеся заголовки CSV',
+                'Неполный набор столбцов универсального CSV',
+                'Нужны столбцы «Организация»/«Название» и «Официальный сайт»/«Сайт»',
+                'Допускается не больше 2000 строк',
+                'Индекс организаций неполон; импорт остановлен для защиты от дублей',
+                'Достигнут предел существующего CSV-индекса',
+            } | {'Неоднозначный столбец: ' + column for column in
+                 ('Организация', 'Официальный сайт', 'Email', 'Телефон', 'Отрасль', 'Исходная карточка')}
+            if isinstance(exc, UnicodeError):
+                reason = 'Не удалось прочитать загрузку в кодировке UTF-8 или заголовок формы в ASCII.'
+            elif isinstance(exc, PermissionError):
+                reason = 'Недостаточно прав для доступа к локальному CSV-индексу.'
+            elif isinstance(exc, OSError):
+                reason = 'Ошибка доступа или записи локального CSV-индекса. Обратитесь к администратору.'
+            elif isinstance(exc, csv.Error):
+                reason = 'Не удалось разобрать CSV: проверьте разделители, кавычки и длину полей.'
+            else:
+                reason = str(exc) if str(exc) in safe_reasons else 'Недопустимые данные импорта. Подробности в серверном журнале.'
+            self.html('<h1>Импорт не выполнен</h1><p role="alert">' + esc(reason)
+                + '</p><p>Проверьте CSV UTF-8, размер до 2 МБ, '
+                'не более 2000 строк и полноту локального индекса. Для универсального CSV нужны столбцы '
+                'id,name,website,email,phone,city,industry,source_url,http_status,site_status,final_url,checked_at.</p>'
+                + link('/collect', 'Вернуться к сбору'), 400)
+
     def mailing_page(self, message='', status=200):
         content = '<h1>Рассылка</h1>'
         if message:
@@ -1140,7 +1523,9 @@ countHolds();
         except ValueError as exc:
             self.html(content + '<p role="alert">' + esc(exc) + '</p>', 400)
             return
-        content += '<article><h2>График новых КП</h2><form method="post" action="/mailing">'
+        content += '<button type="button" id="mailing-schedule-open">График рассылки</button>'
+        content += '<dialog id="mailing-schedule" aria-labelledby="mailing-schedule-title" style="max-width:640px;width:calc(100% - 48px);max-height:85vh;overflow:auto;border:0;border-radius:12px;padding:24px">'
+        content += '<h2 id="mailing-schedule-title">График новых КП</h2><form method="post" action="/mailing">'
         content += '<input type="hidden" name="csrf" value="' + esc(self.server.csrf_token) + '">'
         content += '<label>Интервал, минут <input type="number" name="interval_minutes" min="5" max="120" required value="' + str(settings['interval_minutes']) + '"></label>'
         content += '<fieldset><legend>Дни отправки</legend>'
@@ -1150,15 +1535,36 @@ countHolds();
         for key, label in (('start_time', 'Начало'), ('end_time', 'Окончание (не включается)')):
             content += '<label>' + label + ' <input type="time" name="' + key + '" required value="' + esc(settings[key]) + '"></label> '
         content += '<label>Часовой пояс <input name="timezone" value="Europe/Moscow" readonly></label>'
-        content += '<button>Сохранить расписание</button></form><p>Только будущие назначения. Уже назначенные и отправленные письма сохраняют свой график.</p></article>'
+        content += '<button>Сохранить расписание</button> <button type="button" id="mailing-schedule-close">Закрыть без сохранения</button></form><p>Только будущие назначения. Уже назначенные и отправленные письма сохраняют свой график.</p></dialog>'
         content += self.server.mailing.html(details=True, status=parse_qs(urlsplit(self.path).query).get('status', [''])[0])
-        self.html(content, status)
+        self.followup_nonce = secrets.token_urlsafe(24)
+        content += '''<script nonce="''' + self.followup_nonce + '''">
+(() => {
+  const dialog = document.getElementById('mailing-schedule');
+  document.getElementById('mailing-schedule-open').addEventListener('click', () => dialog.showModal());
+  document.getElementById('mailing-schedule-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => dialog.querySelector('form').reset());
+})();
+</script>'''
+        try:
+            self.html(content, status)
+        finally:
+            self.followup_nonce = None
 
     def do_GET(self):
         if not self.valid_local_request():
             self.respond_json(403, {'error': 'local_host_required'})
             return
         path = urlsplit(self.path).path
+        if getattr(self.server, 'maintenance', False):
+            if path == '/followup':
+                self.html('<h1>Контроль КП</h1><p>Раздел требует обращения к CRM.</p>', 503)
+                return
+            if path == '/api/status':
+                self.respond_json(200, {'service': 'LexRadar Control Center', 'status': 'ok',
+                                        'mode': 'maintenance', 'analysis_enabled': False,
+                                        'mailing_enabled': False})
+                return
         if path == '/followup':
             self.followup_page()
         elif path == '/mailing/summary.json':
@@ -1176,6 +1582,8 @@ countHolds();
             self.proposals_page()
         elif path == '/crm/preview':
             self.crm_selection_preview()
+        elif path.startswith('/crm/batch/'):
+            self.crm_batch_page(path.removeprefix('/crm/batch/'))
         elif path.startswith('/proposal-files/'):
             self.proposal_file(path)
         else:
@@ -1187,6 +1595,8 @@ def main():
     parser.add_argument('--results-dir', type=Path, default=Path.cwd())
     parser.add_argument('--parser-dir', type=Path, default=DEFAULT_PARSER_DIR)
     parser.add_argument('--port', type=int, default=8080)
+    parser.add_argument('--maintenance', action='store_true',
+                        help='serve saved data without writes or CRM requests')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('port must be between 1 and 65535')
@@ -1196,11 +1606,28 @@ def main():
         server.state_dir = Path(__file__).resolve().parent / '.control-center-state'
         server.csrf_token = secrets.token_urlsafe(32)
         server.catalog = Catalog(server.results_dir, server.parser_dir)
-        server.jobs = MVPJobs(server.state_dir, server.parser_dir, server.results_dir)
+        server.workflow_lock = threading.Lock()
+        server.workflow_cache = None
+        server.workflow_generation = 0
+        server.workflow_refreshing = False
+        server.workflow_refresh_error = None
+        server.maintenance = args.maintenance
+        if not args.maintenance or (server.state_dir / 'jobs.sqlite3').exists():
+            server.jobs = MVPJobs(server.state_dir, server.parser_dir, server.results_dir,
+                                  read_only=args.maintenance)
         server.followup = Followup(server.state_dir)
         server.mailing = Mailing(server.state_dir)
-        server.mailing.start()
-        server.followup.start()
+        # Prime the read-only snapshot before accepting requests.
+        warmer = MVPHandler.__new__(MVPHandler)
+        warmer.server = server
+        warmer.path = '/'
+        warmer.command = 'GET'
+        warmer.workflow()
+        if not args.maintenance:
+            server.mailing.start()
+            server.followup.start()
+        else:
+            print('Режим технического обслуживания', flush=True)
         print(f'LexRadar Control Center: http://127.0.0.1:{args.port}', flush=True)
         try:
             server.serve_forever()
@@ -1209,7 +1636,8 @@ def main():
         finally:
             server.followup.stop.set()
             server.mailing.close()
-            server.jobs.close()
+            if hasattr(server, 'jobs'):
+                server.jobs.close()
 
 
 if __name__ == '__main__':

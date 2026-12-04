@@ -73,9 +73,6 @@ def render_client(client, findings, config, *, policy_packet=None, policy_review
     """Personalize the byte-pinned approved original, entirely offline."""
     if config.get("sender", "ИП Голубев") != "ИП Голубев":
         raise ValueError("Seller must be ИП Голубев")
-    raw = APPROVED_TEMPLATE.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != APPROVED_SHA256:
-        raise ValueError("Approved proposal template integrity mismatch")
     selected = evaluate_rules(policy_packet)
     if pricelist_review is not None:
         from .pricelist import review_supported
@@ -87,7 +84,7 @@ def render_client(client, findings, config, *, policy_packet=None, policy_review
     numbers = {item["rule_id"] for item in selected}
     numbers.add(4)
     numbers = sorted(numbers)
-    observations = []
+    blocks = {}
     for number in numbers:
         if number == 8:
             from .pricelist import proposal_block
@@ -103,6 +100,17 @@ def render_client(client, findings, config, *, policy_packet=None, policy_review
             }
         else:
             block = HEALTH_FIELD_BLOCK if number == 6 else BLOCKS[number]
+        blocks[number] = block
+    return render_template(client, config, policy_packet, blocks,
+                           template_path=APPROVED_TEMPLATE, template_sha256=APPROVED_SHA256)
+
+
+def render_template(client, config, packet, blocks, *, template_path, template_sha256):
+    raw = template_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != template_sha256:
+        raise ValueError("Approved proposal template integrity mismatch")
+    observations = []
+    for number, block in blocks.items():
         paragraphs = "".join(
             '<p class="MsoNormal" style="font:11.5pt Arial,sans-serif;margin:6pt 0">'
             + esc(text)
@@ -120,7 +128,7 @@ def render_client(client, findings, config, *, policy_packet=None, policy_review
     values = iter(
         (
             esc(config["date"]),
-            esc(proposal_recipient(client, policy_packet)),
+            esc(proposal_recipient(client, packet)),
             esc(client["url"]),
         )
     )
