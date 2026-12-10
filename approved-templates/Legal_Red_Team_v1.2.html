@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>LexRadar — Правовой стресс-тест</title>
+<style>
+@page {size:A4; margin:15mm 16mm 19mm;}
+*{box-sizing:border-box} body{margin:0;color:#233044;font:10.5pt/1.43 Arial,'DejaVu Sans',sans-serif;overflow-wrap:anywhere} header{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #a7252c;padding-bottom:8pt} .brand{font-size:23pt;font-weight:bold;color:#a7252c;letter-spacing:-.7pt}.tag{font-size:9pt;letter-spacing:1pt;color:#536174} h1{font-size:25pt;line-height:1.12;margin:14pt 0 7pt;color:#192637} h2{font-size:13pt;margin:14pt 0 7pt;padding-bottom:4pt;border-bottom:1px solid #cbd4df;break-after:avoid} h3{font-size:11.5pt;margin:0 0 6pt;break-after:avoid} p{margin:4pt 0;orphans:3;widows:3}.meta{color:#536174;font-size:10pt}.notice{border-left:3px solid #a7252c;background:#f8eeee;padding:8pt 10pt;margin:12pt 0;color:#65252a}.notice strong{display:block;font-size:10pt;letter-spacing:.35pt}.status{font-weight:bold;color:#a7252c}.episode{border-left:2px solid #d4dce6;padding:0 0 0 10pt;margin:10pt 0 13pt}.num{color:#a7252c;font-weight:bold;margin-right:5pt}.evidence{font-size:9pt;color:#536174}.sanction{font-weight:bold;color:#a7252c}.small{font-size:9pt;color:#536174}.legal{break-inside:avoid} table{width:100%;border-collapse:collapse;font-size:9pt;table-layout:fixed} th,td{border-bottom:1px solid #d4dce6;padding:6pt;text-align:left;vertical-align:top} th{background:#e9edf3;color:#233044} thead{display:table-header-group} tr{break-inside:avoid} ol{padding-left:17pt;margin:5pt 0} li{margin:3pt 0} footer{position:fixed;bottom:-13mm;left:0;right:0;border-top:1px solid #d4dce6;padding-top:4pt;font-size:8pt;color:#536174} @media screen{body{max-width:210mm;margin:20px auto;padding:15mm 16mm;background:white}footer{position:static;margin-top:16pt}} 
+</style></head><body>
+<footer>LexRadar · Демонстрационный сценарий. Реального заявителя нет. Обращение не подавалось.</footer>
+<header><span class="brand">LexRadar</span><span class="tag">ПРАВОВОЙ СТРЕСС-ТЕСТ</span></header>
+<h1>Моделирование<br>потребительского конфликта</h1>
+<p class="meta">{{ organization_name }} · {{ audit_date }}</p>
+<aside class="notice"><strong>ДЕМОНСТРАЦИОННЫЙ СЦЕНАРИЙ</strong>Реального заявителя нет. Обращение не подавалось. Материал предназначен исключительно для оценки правовых рисков и не является уведомлением о намерении обратиться в надзорные органы.</aside>
+{% if internal_review %}<p class="status">Не утверждено · для внутренней проверки</p>{% endif %}
+<p><b>Объект анализа:</b> {{ organization_name }} · {{ website }}{% if inn %} · ИНН {{ inn }}{% endif %}</p>
+<p><b>Возможные адресаты:</b> {{ competent_authorities }}</p>
+<h2>Модель юридически мотивированного заявления</h2>
+<p>В рамках гипотетического потребительского конфликта юрист изучает сайт и документацию организации. Причина первоначального конфликта может быть не связана с сайтом. Ниже изложены обстоятельства, которые могли бы стать самостоятельным предметом правовой оценки.</p>
+<p class="small">Материал основан на наблюдениях на дату аудита. {{ currentness_note }}</p>
+{% for section in sections %}
+<h2>{{ section.title }}</h2>
+{% for episode in section.episodes %}
+<article class="episode"><h3><span class="num">{{ episode.number }}.</span>{{ episode.title }}</h3>
+<p><b>Фактические обстоятельства.</b> {{ episode.fact }}</p>
+{% for evidence in episode.evidence %}<p class="evidence"><b>Доказательство:</b> {{ evidence.url }} · {{ evidence.date }} · {{ evidence.description }}</p>{% endfor %}
+<div class="legal"><p><b>Правовая оценка.</b> {{ episode.reasoning }}</p><p><b>Правовое основание:</b> {{ episode.norm }} <span class="sanction">{{ episode.sanction }}</span></p></div>
+<p><b>Пределы вывода.</b> {{ episode.limits }}</p>
+<p><b>Модель требования заявителя.</b> {{ episode.request }}</p>
+</article>{% endfor %}{% endfor %}
+<h2>Модель итоговых требований заявителя</h2>
+<ol><li>Рассмотреть изложенные обстоятельства в пределах компетенции.</li><li>При наличии законных оснований установить необходимые факты и исследовать документы.</li><li>При подтверждении нарушения принять предусмотренные законом меры реагирования.</li><li>Предоставить мотивированный ответ по результатам рассмотрения.</li></ol>
+<h2>Сводка возможной ответственности</h2>
+<table><colgroup><col style="width:29%"><col style="width:24%"><col style="width:24%"><col style="width:23%"></colgroup><thead><tr><th>Эпизод</th><th>Норма / КоАП</th><th>Возможная санкция</th><th>Условия применения</th></tr></thead><tbody>{% for row in sanctions %}<tr><td>{{ row.episode }}</td><td>{{ row.norm }}</td><td class="sanction">{{ row.amount }}</td><td>{{ row.conditions }}</td></tr>{% endfor %}</tbody></table>
+<p class="small">Санкции не являются прогнозом назначения штрафа. Повторяющиеся и альтернативные составы не суммируются автоматически.</p>
+{% if sources %}<h2>Правовые источники</h2>{% for source in sources %}<p class="small">{{ source.title }} · {{ source.url }} · проверено {{ source.date }}</p>{% endfor %}{% endif %}
+<p class="small">Организация может самостоятельно проверить и устранить выявленные недостатки независимо от приобретения услуг LexRadar.</p>
+</body></html>
