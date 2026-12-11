@@ -1,17 +1,21 @@
 """Four-step Control Center using the existing queue, engines and saved data."""
 import argparse
 import fcntl
+import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from copy import copy, deepcopy
 from contextlib import closing
-from datetime import date, datetime, timezone
+from functools import lru_cache
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from collections import Counter
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -19,14 +23,14 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from control_center import ControlHandler
 from control_catalog import Catalog, domain
-from control_jobs import Jobs
+from control_jobs import Jobs, TASKS, now as job_time
 from control_leads import DEFAULT_PARSER_DIR, analysis_rows, merge_leads
 from control_analysis import target, industry_round_robin
 from control_pages import esc, link, crm_status, crm_entity_links
 from control_enrichment import observation
 from control_results import read_file
 from control_mailing import Mailing, validate_settings
-from control_followup import Followup, ID, call_available
+from control_followup import Followup, ID, call_available, sent_time
 from control_industry_reviews import INDUSTRIES, MAX_PDF, STATE_DIR, Reviews, review_due, today
 
 
@@ -182,12 +186,18 @@ class MVPHandler(ControlHandler):
             start = page.find('<nav aria-label="Разделы центра управления">')
             end = page.find('</nav>', start)
             if start >= 0 and end >= 0:
-                nav = NAV
+                nav = (link('/second-touch', 'Повторные касания')
+                       if getattr(self.server, 'local_crm_repeat', False) else NAV)
                 page = page[:start] + '<nav aria-label="Разделы центра управления">' + nav + page[end:]
             start = page.find('<footer>')
             end = page.find('</footer>', start)
             if start >= 0 and end >= 0:
                 page = page[:start] + '<footer><p>Локальная панель · Статус рассылки — в разделе «Рассылка»</p>' + page[end:]
+            if '<nav aria-label="Разделы центра управления">' in page and getattr(self.server, 'jobs', None):
+                self.operation_nonce = secrets.token_urlsafe(24)
+                before, end, after = page.rpartition('</body>')
+                if end:
+                    page = before + self.operation_dialog() + end + after
             body = page.encode('utf-8')
         super().respond(status, body, content_type)
 
@@ -212,6 +222,7 @@ class MVPHandler(ControlHandler):
         with lock:
             cached = self.server.workflow_cache
             if cached is None:
+                self.server.workflow_attempted_at = time.monotonic()
                 result = self._workflow()
                 self.server.workflow_cache = (time.monotonic(), result,
                                                self.workflow_observations)
@@ -224,11 +235,14 @@ class MVPHandler(ControlHandler):
                 threading.Thread(target=copy(self)._refresh_workflow,
                                  args=(generation,), daemon=True).start()
             created, result, observations = deepcopy(cached)
-            self.workflow_snapshot = (created, getattr(self.server, 'workflow_refresh_error', None) is not None)
+            self.workflow_snapshot = (created, getattr(self.server, 'workflow_attempted_at', created),
+                                      getattr(self.server, 'workflow_refresh_error', None) is not None)
         self.workflow_observations = observations
         return result
 
     def _refresh_workflow(self, generation):
+        with self.server.workflow_lock:
+            self.server.workflow_attempted_at = time.monotonic()
         try:
             result = self._workflow()
             observations = self.workflow_observations
@@ -465,12 +479,14 @@ class MVPHandler(ControlHandler):
                        'фоновые циклы рассылки и контроля остановлены.</p>') + content
         snapshot = getattr(self, 'workflow_snapshot', None)
         if snapshot is not None:
-            created, refresh_failed = snapshot
-            age = max(0, int(time.monotonic() - created))
-            content = f'<p>Возраст снимка данных при загрузке страницы: {age} с.</p>' + content
-            if refresh_failed:
-                content = ('<p role="alert">Фоновое обновление не удалось. Показан последний '
-                           'доступный снимок. Обновите страницу позже.</p>') + content
+            created, attempted, refresh_failed = snapshot
+            now = time.monotonic()
+            age, attempt_age = max(0, int(now - created)), max(0, int(now - attempted))
+            if refresh_failed or age > 120:
+                content = (f'<p role="alert">Снимок устарел. Последний успех {age} с назад, '
+                           f'последняя попытка {attempt_age} с назад.</p>') + content
+            else:
+                content = f'<p>Снимок обновлён {age} с назад, последняя попытка {attempt_age} с назад.</p>' + content
         if getattr(self, 'csv_import_form', False):
             content += ('<article><h2>Импорт CSV</h2><form method="post" action="/collect/import" enctype="multipart/form-data">'
                 '<input type="hidden" name="csrf" value="' + esc(self.server.csrf_token) + '">'
@@ -498,6 +514,134 @@ class MVPHandler(ControlHandler):
             if row and row['kind'] in {'parser-v3', 'analysis-batch', 'analysis-site'}:
                 content = self.execution_progress(row) + '<details><summary>Служебное</summary>' + content + '</details>'
         super().html(content, status)
+
+    def operation_dialog(self):
+        return f'<script nonce="{self.operation_nonce}">' + """
+(() => {
+  const started = 'lexradar.operations.since';
+  const dismissed = 'lexradar.operations.dismissed';
+  const since = localStorage.getItem(started) ||
+    new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
+  localStorage.setItem(started, since);
+  const dialog = document.createElement('dialog');
+  dialog.setAttribute('aria-labelledby', 'operation-title');
+  dialog.style.cssText = 'position:fixed;inset:1rem 1rem auto auto;margin:0;z-index:1000;' +
+    'max-width:min(36rem,85vw);max-height:70vh;padding:1.5rem;box-shadow:0 6px 25px #0005';
+  dialog.setAttribute('aria-live', 'polite');
+  dialog.innerHTML = '<h2 id="operation-title">Завершённые операции</h2><ul></ul>';
+  dialog.addEventListener('cancel', event => event.preventDefault());
+  document.body.append(dialog);
+  const list = dialog.querySelector('ul');
+  let visible = '';
+  async function poll() {
+    try {
+      const response = await fetch('/operation-results?since=' + encodeURIComponent(since));
+      if (!response.ok) return;
+      const seen = new Set(JSON.parse(localStorage.getItem(dismissed) || '[]'));
+      const pending = (await response.json()).filter(row => !seen.has(row.id));
+      const key = pending.map(row => row.id).join(',');
+      if (key === visible) return;
+      visible = key;
+      list.replaceChildren();
+      for (const row of pending) {
+        const item = document.createElement('li');
+        const title = document.createElement('strong');
+        title.textContent = row.title + ' · ' + new Date(row.ended).toLocaleString('ru-RU');
+        const metrics = document.createElement('p');
+        metrics.textContent = Object.entries(row.metrics).map(([label, total]) => label + ' ' + total).join(' · ');
+        const protocol = document.createElement('a');
+        protocol.href = row.url;
+        protocol.textContent = 'Полный протокол';
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.textContent = 'Закрыть';
+        close.style.marginInlineStart = '1rem';
+        close.addEventListener('click', () => {
+          const saved = new Set(JSON.parse(localStorage.getItem(dismissed) || '[]'));
+          saved.add(row.id);
+          localStorage.setItem(dismissed, JSON.stringify([...saved]));
+          item.remove();
+          if (!list.children.length) dialog.close();
+        });
+        item.append(title, metrics, protocol, ' ', close);
+        list.append(item);
+      }
+      if (pending.length && !dialog.open) dialog.show();
+      if (!pending.length && dialog.open) dialog.close();
+    } catch {
+      // Retry transient request failures.
+    } finally {
+      setTimeout(poll, 5000);
+    }
+  }
+  poll();
+})();
+</script>"""
+
+    def operation_results(self):
+        since = parse_qs(urlsplit(self.path).query).get('since', [''])[0]
+        try:
+            cutoff = datetime.fromisoformat(since)
+            if cutoff.utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            return self.respond_json(400, {'error': 'invalid_operation_cutoff'})
+        jobs = getattr(self.server, 'jobs', None)
+        rows = []
+        if jobs:
+            kinds = ('parser-v3', 'analysis-batch', 'crm-batch', *TASKS)
+            placeholders = ','.join('?' for _ in kinds)
+            with jobs.lock:
+                rows = jobs.db.execute(
+                    f'SELECT id,kind,status,ended,result FROM jobs WHERE ended >= ? '
+                    f'AND kind IN ({placeholders}) ORDER BY ended, id',
+                    (cutoff.astimezone(timezone.utc).isoformat(timespec='seconds'), *kinds)).fetchall()
+        results = []
+        for row in rows:
+            kind, identifier, ended = row['kind'], row['id'], row['ended']
+            url = '/jobs/' + identifier
+            if kind == 'parser-v3':
+                title = 'Сбор организаций'
+                result = json.loads(row['result'])
+                metrics = {'Обработано': result.get('cards_reviewed', '—'), 'Пригодных': result.get('usable', '—'),
+                           'ERROR': int(row['status'] in {'failed', 'cancelled'})}
+            elif kind == 'analysis-batch':
+                title, metrics = self.analysis_operation_result(jobs, identifier)
+            elif kind == 'crm-batch':
+                title, url = 'Передача КП в CRM', '/crm/batch/' + identifier
+                metrics = self.crm_operation_metrics(json.loads(row['result']))
+            else:
+                title = TASKS[kind]
+                metrics = {'Обработано': 1, 'Успешно': int(row['status'] == 'succeeded'),
+                           'ERROR': int(row['status'] in {'failed', 'cancelled'})}
+            results.append(dict(id=identifier, title=title, ended=ended, metrics=metrics, url=url))
+        self.respond_json(200, results)
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def analysis_operation_result(jobs, identifier):
+        params = json.loads(jobs.get(identifier)['params'])
+        title = 'Повторная обработка досье' if params.get('repass') else 'Проверка сайтов'
+        counts = Counter()
+        for child in jobs.analysis_children(identifier):
+            status = child['status']
+            if status == 'succeeded':
+                target_domain = json.loads(child['params'])['domain']
+                saved = observation(jobs.state_dir, child, target_domain, read_dossier=False)
+                counts[saved['qualification'] or 'HOLD'] += 1
+            else:
+                counts['Пропущено' if status == 'skipped' else 'ERROR'] += 1
+        return title, {'Обработано': sum(counts.values()), **{key: counts[key] for key in
+                       ('READY', 'REJECT', 'HOLD', 'ERROR', 'Пропущено')}}
+
+    @staticmethod
+    def crm_operation_metrics(job):
+        counts = Counter(row[0] for row in job['articles'])
+        operations = Counter(operation for _, _, _, operations in job['articles'] for operation in operations)
+        return {'Обработано': len(job['articles']), 'Успешно': counts['success'], 'HOLD': counts['hold'],
+                'ERROR': counts['error'] + (job['total'] - len(job['articles']) if job['failed'] else 0),
+                'Ранее завершено': job['skipped'], 'Организаций': operations['Account'],
+                'PDF': operations['pdf'], 'Черновиков': operations['Email']}
 
     def network_selection(self, data, state=None):
         from src.lexradar.crm_networks import select_networks
@@ -934,21 +1078,103 @@ form.addEventListener('submit', () => {
         self.html(content + '<p>Передача не подтверждает согласие получателя на рекламную отправку. Без отдельного подтверждённого основания отправка заблокирована.</p>' + back)
 
     def do_POST(self):
+        if getattr(self.server, 'local_crm_repeat', False):
+            self.respond_json(405, {'error': 'crm_repeat_preview_read_only'})
+            return
         if getattr(self.server, 'maintenance', False) and urlsplit(self.path).path != '/refresh':
             self.respond_json(503, {'error': 'maintenance_mode'})
             return
+        repeat_state = getattr(self.server, 'crm_repeat_state', None)
+        path = urlsplit(self.path).path
+        if (repeat_state and path.startswith(('/autonomous', '/second-touch'))
+                and (repeat_state != self.server.state_dir
+                     or path not in {'/second-touch/prepare', '/second-touch/simulate', '/second-touch/draft'})):
+            self.respond_json(405, {'error': 'crm_repeat_preview_read_only'})
+            return
+        if self.path == '/internal/lexradar/scheduled-repeat':
+            return self.scheduled_repeat_post()
         self.invalidate_workflow()
         try:
             return self._do_POST()
         finally:
             self.invalidate_workflow()
 
+    scheduled_repeat_lock = threading.Lock()
+    scheduled_repeat_nonces = {}
+
+    def scheduled_repeat_post(self):
+        token = os.environ.get('LEXRADAR_SCHEDULED_REPEAT_TOKEN', '')
+        if (not self.valid_local_request() or not re.fullmatch(r'[0-9a-f]{64}', token)
+                or self.headers.get_all('Origin') or self.headers.get_all('Transfer-Encoding')):
+            return self.respond_json(403, {'error': 'forbidden'})
+        auth = self.headers.get_all('Authorization', [])
+        if len(auth) != 1 or not re.fullmatch(r'LexRadar [0-9a-f]{64}', auth[0]):
+            return self.respond_json(403, {'error': 'forbidden'})
+
+        from control_second_touch import (
+            DraftAPI, JOURNALS, OPERATOR_EVIDENCE, RepeatPreviewAPI, https_crm_url, scheduled_repeat_decision,
+        )
+
+        lengths = self.headers.get_all('Content-Length', [])
+        if (len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,3}', lengths[0])
+                or not 1 <= int(lengths[0]) <= 512 or self.headers.get_content_type() != 'application/json'):
+            return self.respond_json(400, {'error': 'invalid_request'})
+        try:
+            self.connection.settimeout(5)
+            raw = self.rfile.read(int(lengths[0]))
+        except OSError:
+            return self.respond_json(400, {'error': 'invalid_request'})
+        key = bytes.fromhex(token)
+        if not hmac.compare_digest(auth[0][9:], hmac.new(key, b'request\n' + raw, hashlib.sha256).hexdigest()):
+            return self.respond_json(403, {'error': 'forbidden'})
+        try:
+            request = json.loads(raw)
+            if not isinstance(request, list):
+                raise ValueError
+            email_id, slot, modified_at, enabled, issued_at, nonce = request
+            if (not isinstance(email_id, str) or not ID.fullmatch(email_id)
+                    or type(enabled) is not bool
+                    or type(issued_at) is not int or abs(int(time.time()) - issued_at) > 30
+                    or not isinstance(nonce, str) or not re.fullmatch(r'[0-9a-f]{32}', nonce)
+                    or any(not isinstance(value, str) or not re.fullmatch(
+                        r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', value)
+                        for value in (slot, modified_at))):
+                raise ValueError
+            sent_time(slot)
+            sent_time(modified_at)
+        except (ValueError, TypeError):
+            return self.respond_json(400, {'error': 'invalid_request'})
+        with self.scheduled_repeat_lock:
+            now = int(time.time())
+            nonces = self.scheduled_repeat_nonces
+            for expired in [item for item, until in nonces.items() if until < now]:
+                del nonces[expired]
+            if nonce in nonces or abs(now - issued_at) > 30:
+                return self.respond_json(403, {'error': 'forbidden'})
+            nonces[nonce] = issued_at + 30
+        try:
+            origin = os.environ.get('LEXRADAR_SCHEDULED_REPEAT_CRM_ORIGIN')
+            api = RepeatPreviewAPI(https_crm_url(origin) if origin else None)
+            state = self.server.state_dir
+            coupon_live = enabled and os.environ.get('LEXRADAR_SCHEDULED_COUPON_ENABLED') == '1'
+            decision = scheduled_repeat_decision(
+                api, state, state / OPERATOR_EVIDENCE, JOURNALS, email_id, slot, modified_at, enabled=enabled,
+                coupon_writer=(lambda: DraftAPI(base_url=api.base_url)) if coupon_live else None,
+            )
+        except Exception as exc:
+            self.log_error('Scheduled repeat check failed (%s)', type(exc).__name__)
+            return self.respond_json(503, {'decision': 'HOLD'})
+        if decision not in {'CLAIM', 'CANCEL'}:
+            decision = 'HOLD'
+        signature = hmac.new(key, b'response\n' + raw + b'\n' + decision.encode(), hashlib.sha256).hexdigest()
+        return self.respond_json(200, {'decision': decision, 'signature': signature})
+
     def _do_POST(self):
         if urlsplit(self.path).path == '/industry-reviews':
             return self.industry_review_post()
         if urlsplit(self.path).path == '/collect/import':
             return self.import_csv_page()
-        if urlsplit(self.path).path not in {'/crm/preview', '/followup/action', '/followup/tasks', '/followup/plan', '/holds/retry', '/mailing', '/analysis/repass'}:
+        if urlsplit(self.path).path not in {'/crm/preview', '/followup/action', '/followup/tasks', '/followup/plan', '/holds/retry', '/mailing', '/mailing/repeat-control', '/analysis/repass', '/second-touch/approve', '/second-touch/prepare', '/second-touch/simulate', '/second-touch/draft', '/autonomous/recover-inbound', '/autonomous/recheck-inbound'}:
             return super().do_POST()
         if not self.valid_local_request():
             self.reject_post(403, 'local_host_required', 'invalid_host')
@@ -977,6 +1203,108 @@ form.addEventListener('submit', () => {
                 or not hmac.compare_digest(values['csrf'][0].encode('utf-8'), token.encode('utf-8'))
                 or (urlsplit(self.path).path in {'/followup/action', '/followup/tasks'} and values.get('confirm') != ['yes'])):
             self.reject_post(403, 'confirmation_required', 'csrf_or_confirmation_invalid')
+            return
+        if urlsplit(self.path).path == '/mailing/repeat-control':
+            from control_second_touch import set_repeat_enabled
+
+            action = values.get('enabled')
+            if set(values) != {'csrf', 'enabled'} or action not in (['yes'], ['no']):
+                return self.html('<h1>Выберите режим повторных касаний</h1>', 400)
+            if getattr(self.server, 'crm_repeat_state', None):
+                return self.html('<h1>Предпросмотр доступен только для чтения</h1>', 405)
+            try:
+                set_repeat_enabled(self.server.state_dir, action == ['yes'])
+            except OSError:
+                return self.html('<h1>Настройка не сохранена</h1><p>Повторите после завершения сверки.</p>', 409)
+            return self.redirect_crm_batch('/')
+        if urlsplit(self.path).path == '/autonomous/recheck-inbound':
+            recheck = getattr(self.server, 'inbound_recheck', None)
+            if set(values) != {'csrf'} or recheck is None:
+                return self.html('<h1>Почтовая сверка недоступна</h1>', 409)
+            recheck.request()
+            return self.redirect_crm_batch('/autonomous')
+        if urlsplit(self.path).path == '/autonomous/recover-inbound':
+            from control_inbound import RECOVERY_FIELDS, RecoveryChanged, confirm_recovery
+            from src.lexradar.contact_reservation import Blocked
+
+            operator = values.get('operator', [''])[0].strip()
+            if (set(values) != {'csrf', 'version', 'operator', 'confirm'}
+                    or any(len(value) != 1 for value in values.values())
+                    or values['confirm'] != ['yes'] or not 1 <= len(operator) <= 120):
+                return self.html('<h1>Требуется подтверждение владельца</h1>', 400)
+            try:
+                version = json.loads(values['version'][0])
+                if (not isinstance(version, dict) or version.keys() != RECOVERY_FIELDS.keys()
+                        or any(not isinstance(value, list) or len(value) != 2
+                               or not isinstance(value[0], str) or not re.fullmatch(r'[0-9a-f]{64}', value[0])
+                               or not isinstance(value[1], str) or len(value[1]) > 500
+                               for value in version.values())):
+                    raise ValueError('invalid recovery version')
+            except ValueError:
+                return self.html('<h1>Откройте актуальную форму восстановления</h1>'
+                                 + link('/autonomous', 'Открыть почтовую сверку'), 400)
+            try:
+                recheck = getattr(self.server, 'inbound_recheck', None)
+                if recheck is None or recheck.progress == ('failed', None):
+                    raise Blocked('inbound_recovery_snapshot_changed_or_unverified')
+                confirm_recovery(self.server.state_dir, version, operator)
+            except RecoveryChanged as exc:
+                notice = ('<p role="alert">После открытия формы изменились данные сверки. '
+                          'Проверьте текущий результат и подтвердите восстановление заново.</p><ul>'
+                          + ''.join('<li>' + esc(field) + '</li>' for field in exc.fields) + '</ul>')
+                return self.autonomous_page(notice=notice, operator=operator, http_status=409)
+            except Blocked as exc:
+                message = ('Срок подтверждения истёк. Используйте актуальную форму или запросите свежую сверку.'
+                           if str(exc) == 'inbound_recovery_snapshot_expired'
+                           else 'Сейчас нет подтверждаемой контрольной точки. Проверьте текущий статус сверки.')
+                return self.autonomous_page(notice='<p role="alert">' + esc(message) + '</p>',
+                                            operator=operator, http_status=409)
+            except (OSError, ValueError, TypeError, KeyError):
+                return self.autonomous_page(
+                    notice='<p role="alert">Не удалось прочитать или сохранить контрольную точку.</p>',
+                    operator=operator, http_status=409)
+            if recheck := getattr(self.server, 'inbound_recheck', None):
+                recheck.request()
+            return self.redirect_crm_batch('/autonomous')
+        if urlsplit(self.path).path in {'/second-touch/prepare', '/second-touch/simulate', '/second-touch/draft'}:
+            action = urlsplit(self.path).path.rsplit('/', 1)[-1]
+            prepare = action == 'prepare'
+            eid, preview = (values.get(key, [''])[0] for key in ('email_id', 'preview'))
+            scope = values.get('scope', ['local'])[0]
+            fields = {'csrf', 'email_id'} | ({'preview'} if not prepare else set())
+            if (not fields <= values.keys() <= fields | {'scope'}
+                    or any(len(value) != 1 for value in values.values())
+                    or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', eid)
+                    or scope not in {'local', 'crm'}
+                    or not prepare and not re.fullmatch(r'[0-9a-f]{64}', preview)):
+                return self.html('<h1>Предпросмотр недоступен</h1>', 400)
+            if action == 'draft':
+                return self.second_touch_draft_post(eid, preview, scope == 'crm')
+            return self.second_touch_technical(eid, crm_only=scope == 'crm',
+                                               prepare=prepare, simulate=None if prepare else preview)
+        if urlsplit(self.path).path == '/second-touch/approve':
+            from control_second_touch import approve_from_ui
+            from src.lexradar.contact_reservation import Blocked
+
+            try:
+                if (set(values) != {'csrf', 'email_id', 'content', 'operator', 'source', 'confirm', 'stops'}
+                        or any(len(v) != 1 for v in values.values())
+                        or values['confirm'] != ['yes'] or values['stops'] != ['yes']):
+                    raise Blocked('individual_review_confirmation_required')
+                eid, content, operator, source = (values[key][0].strip()
+                                                   for key in ('email_id', 'content', 'operator', 'source'))
+                if (not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', eid)
+                        or not re.fullmatch(r'[0-9a-f]{64}', content)
+                        or not 1 <= len(operator) <= 120 or not 1 <= len(source) <= 500):
+                    raise Blocked('individual_review_form_invalid')
+                approve_from_ui(self.server.state_dir, eid, content, operator, source)
+            except (Blocked, OSError, ValueError, TypeError, KeyError) as exc:
+                self.respond_json(409, {'error': str(exc) if isinstance(exc, Blocked)
+                                       else 'individual_review_unconfirmed'})
+                return
+            self.send_response(303)
+            self.send_header('Location', '/second-touch/candidate/' + eid)
+            self.write_response(b'', 'text/plain')
             return
         if urlsplit(self.path).path == '/followup/plan':
             from daily_call_plan import DailyPlan, build_plan, espo
@@ -1117,10 +1445,9 @@ form.addEventListener('submit', () => {
                 not (o['lead'].get('email') or o['lead'].get('phone') or o['saved']['contacts']) for o in offers):
             return self.html('<h1>Подтверждение отклонено</h1><p>Проверьте выбор. Для части КП может требоваться ручная сверка.</p>' + back, 400)
         mailing = set(values.get('mailing', [])) & pending
-        job_id = secrets.token_urlsafe(24)
-        job = dict(selected=selected, total=len(offers), skipped=len(completed), articles=[],
+        job_id = secrets.token_hex(16)
+        job = dict(id=job_id, started=job_time(), selected=selected, total=len(offers), skipped=len(completed), articles=[],
                    current='', finished=False, failed=False)
-        # shortcut: progress is process-local; durable CRM steps survive a service restart.
         self.server.crm_batches = {**dict(list(jobs.items())[-9:]), job_id: job}
         drafts = values.get('stage') in (['draft_batch'], ['draft'])
         threading.Thread(target=self.run_crm_batch, args=(job, offers, networks, retry, mailing, drafts),
@@ -1168,6 +1495,10 @@ form.addEventListener('submit', () => {
 
     def crm_batch_page(self, job_id):
         job = getattr(self.server, 'crm_batches', {}).get(job_id)
+        if job is None and (jobs := getattr(self.server, 'jobs', None)):
+            saved = jobs.get(job_id)
+            if saved and saved['kind'] == 'crm-batch':
+                job = json.loads(saved['result'])
         if job is None:
             return self.html('<h1>Экран партии недоступен</h1><p>'
                              + link('/proposals', 'Открыть журнал готовых КП') + '</p>', 404)
@@ -1195,7 +1526,7 @@ form.addEventListener('submit', () => {
             problems = ''.join(detail for status, _, detail, _ in articles if status != 'success')
             if problems:
                 content += '<h2>Требуют внимания</h2><ul>' + problems + '</ul>'
-            content += '<details><summary>Полный протокол передачи</summary>'
+            content += '<details open><summary>Полный протокол передачи</summary>'
             content += ''.join(article for _, article, _, _ in articles) + '</details>'
         content += '<div class="grid"><form action="/proposals"><button>Вернуться к готовым предложениям</button></form>'
         if finished:
@@ -1212,7 +1543,19 @@ form.addEventListener('submit', () => {
             self.log_error('CRM batch interrupted: %s', type(exc).__name__)
         finally:
             self.invalidate_workflow()
-            job['finished'] = True
+            try:
+                jobs = self.server.jobs
+                summary = {key: job[key] for key in ('articles', 'failed', 'total', 'skipped')}
+                summary['finished'] = True
+                with jobs.lock, jobs.db:
+                    jobs.db.execute(
+                        'INSERT INTO jobs(id,kind,status,created,started,ended,result) VALUES(?,?,?,?,?,?,?)',
+                        (job['id'], 'crm-batch', 'failed' if job['failed'] else 'succeeded',
+                         job['started'], job['started'], job_time(), json.dumps(summary, ensure_ascii=False)))
+            except (AttributeError, sqlite3.Error):
+                self.log_error('CRM batch protocol could not be saved')
+            finally:
+                job['finished'] = True
 
     @staticmethod
     def crm_offer_row(offer, email):
@@ -1338,7 +1681,7 @@ form.addEventListener('submit', () => {
             article = '<article><h2>' + esc(lead['name']) + '</h2><p>' + esc(message) + '</p>' + details + '</article>'
             problem = (f'<li><strong>{esc(lead["name"])}</strong> · {outcome.upper()} · '
                        f'{esc(reason or crm_status(status))}</li>')
-            job['articles'].append((outcome, article, problem, operations))
+            job['articles'].append((outcome, article, problem, sorted(operations)))
 
     def proposal_file(self, path):
         parts = path.split('/')
@@ -1480,7 +1823,11 @@ form.addEventListener('submit', () => {
                                'внешняя история может быть неполной. Перед записью действуют штатные проверки CRM.')
         except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
             pass
-        content = '<h1>От организаций к готовым предложениям</h1><p class="lead">Пройдите четыре шага. После CRM-экспорта письма попадают в очередь; отправка требует отдельного разрешения.</p><p>Показатели по всей доступной базе, включая исторический импорт; организации объединены по домену. Это не итоги последнего запуска.</p><div class="grid">'
+        content = '<h1>От организаций к готовым предложениям</h1><p class="lead">Пройдите четыре шага. После CRM-экспорта письма попадают в очередь; отправка требует отдельного разрешения.</p><p>Показатели по всей доступной базе, включая исторический импорт; организации объединены по домену. Это не итоги последнего запуска.</p>'
+        mailing = getattr(self.server, 'mailing', None)
+        if mailing:
+            content += '<div id="mail-health">' + mailing.health_html() + '</div>'
+        content += '<div class="grid">'
         for label, description, url, enabled in (
             ('1. Собрать организации', 'Организаций в базе', '/collect', True),
             ('2. Проверить сайты', 'Ожидают проверки', '/analysis', counts['usable'] > 0),
@@ -1517,8 +1864,8 @@ form.addEventListener('submit', () => {
         followup = getattr(self.server, 'followup', None)
         if followup and not getattr(self.server, 'maintenance', False):
             content += followup.summary_html()
-        mailing = getattr(self.server, 'mailing', None)
         if mailing:
+            content += self.touch_summary()
             content += mailing.summary_html()
             self.home_nonce = secrets.token_urlsafe(24)
             content += '''<script nonce="''' + self.home_nonce + '''">
@@ -1529,6 +1876,7 @@ form.addEventListener('submit', () => {
       const response = await fetch('/mailing/summary.json', {cache: 'no-store', signal: AbortSignal.timeout(10000)});
       if (!response.ok) throw new Error('summary unavailable');
       const data = await response.json();
+      document.getElementById('mail-health').innerHTML = data.mail_health;
       card.querySelectorAll('[data-mailing]').forEach(node => {
         node.textContent = data[node.dataset.mailing];
         if (node.dataset.mailing === 'reserve') node.style.color = data.reserve_color;
@@ -1554,11 +1902,917 @@ form.addEventListener('submit', () => {
         finally:
             self.home_nonce = None
 
+    def touch_summary(self):
+        from control_mail_health import read, timestamp
+        from control_sales_dry_run import MAX_AGE
+        from control_second_touch import CRM_REPORT, SCHEDULE_REPORT, repeat_enabled
+
+        state = self.server.state_dir
+        report = read(state / CRM_REPORT)
+        schedule = read(state / SCHEDULE_REPORT)
+        checked = timestamp(report.get('checked_at'))
+        now = datetime.now(timezone.utc)
+        fresh = checked is not None and timedelta(0) <= now - checked <= MAX_AGE
+        if schedule.get('checked_at') != report.get('checked_at'):
+            schedule = {}
+        plans = schedule.get('assignments', {})
+        preparing = {item['email_id'] for item in schedule.get('actions', [])
+                     if item['action'] == 'prepare_materials'}
+        first = read(state / 'mailing.json')
+        counts = [Counter(), Counter(), Counter()]
+        for item in first.values():
+            status = item.get('status')
+            if status == 'QUEUED':
+                status = 'READY' if item.get('observed_draft') else 'WAIT'
+            counts[0][status if status in {'READY', 'SCHEDULED', 'SENT', 'WAIT'} else 'HOLD'] += 1
+        if fresh:
+            for row in report.get('rows', []):
+                last = row['last_sent']
+                if last >= 2:
+                    counts[1]['SENT'] += 1
+                if last == 3:
+                    counts[2]['SENT'] += 1
+                if last not in (1, 2):
+                    continue
+                eid = row['email_id']
+                stage = 'legal_red_team' if last == 1 else 'final_offer'
+                plan = plans.get(f'{eid}:{stage}', {})
+                if row['business_state'] == 'STOP' or row.get('schedule_blocker'):
+                    status = 'HOLD'
+                elif row.get('crm_send_at'):
+                    status = 'SCHEDULED'
+                elif eid in preparing or row['status'] == 'WAIT' or row['reason'] == 'before_five_calendar_days':
+                    status = 'WAIT'
+                else:
+                    status = row['status']
+                counts[last][status if status in {'WAIT', 'READY', 'SCHEDULED'} else 'HOLD'] += 1
+                if status == 'READY' and plan.get('status') == 'PLAN' and plan.get('execution') == 'SIMULATED':
+                    slot = timestamp(plan.get('slot'))
+                    if slot and slot > now:
+                        counts[last]['SIMULATED'] += 1
+
+        enabled = repeat_enabled(state)
+        status = 'Разрешены оператором' if enabled else 'Выключены оператором'
+        content = f'<section><h2>Касания</h2><p>Автоматические повторные касания · {status}</p>'
+        content += '<p>Фоновый планировщик работает в симуляции. Для выпуска нужен настроенный AUTO-SENDER-03.</p>'
+        if not getattr(self.server, 'maintenance', False) and not getattr(self.server, 'crm_repeat_state', None):
+            value, label = ('no', 'Выключить повторы') if enabled else ('yes', 'Разрешить повторы')
+            content += ('<form method="post" action="/mailing/repeat-control">'
+                        f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
+                        f'<button name="enabled" value="{value}">{label}</button></form>')
+        content += ('<p>Первое касание по локальной очереди. Повторные касания учитываются после отправки предыдущего.</p>'
+                    '<table><thead><tr><th>Касание</th><th>Ожидают подготовки</th><th>Готовы</th>'
+                    '<th>Запланированы в CRM</th><th>Отправлены</th><th>Заблокированы</th>'
+                    '<th>Слоты в симуляции</th></tr></thead><tbody>')
+        for index, label in enumerate(('Первое', 'Второе', 'Третье')):
+            content += f'<tr><th scope="row">{label}</th>'
+            for status in ('WAIT', 'READY', 'SCHEDULED', 'SENT', 'HOLD', 'SIMULATED'):
+                available = (bool(first) and status != 'SIMULATED') if index == 0 else fresh
+                value = counts[index][status] if available else '—'
+                content += f'<td>{value}</td>'
+            content += '</tr>'
+        content += '</tbody></table>'
+        if not fresh:
+            content += '<p>Нет свежей сверки повторных касаний.</p>'
+        return content + '<p>' + link('/mailing/repeats', 'Материалы и причины блокировок') + '</p></section>'
+
+    def crm_repeat_page(self):
+        from control_mail_health import read, timestamp
+        from control_sales_dry_run import MAX_AGE
+        from control_second_touch import CRM_REPORT, DOSSIER_REPORT, SCHEDULE_REPORT
+        from src.lexradar.contact_admission import MOSCOW
+
+        state_dir = getattr(self.server, 'crm_repeat_state', None) or self.server.state_dir
+        report = read(state_dir / CRM_REPORT)
+        schedule = read(state_dir / SCHEDULE_REPORT)
+        if schedule.get('checked_at') != report.get('checked_at'):
+            schedule = {}
+        local_preview = getattr(self.server, 'local_crm_repeat', False)
+        checked = report.get('checked_at')
+        observed = timestamp(checked)
+        if not observed:
+            return self.html('<h1>Повторные касания</h1><p>Симуляция · HOLD · Сверка EspoCRM недоступна.</p>')
+        stale = not timedelta(0) <= datetime.now(timezone.utc) - observed <= MAX_AGE
+
+        groups = {'Ожидают срока': {}, 'Ожидают материалы': {}, 'Готовы ко второму': {}, 'Готовы к третьему': {},
+                  'STOP': {}, 'HOLD': {}, 'Третье касание отправлено': {}}
+        clients = {}
+        rows = report.get('rows', [])
+        diagnostics = read(state_dir / DOSSIER_REPORT).get('rows', {})
+        packages = {item['email_id']: item for item in report.get('technical_admission', [])}
+        material_wait = {row['email_id'] for row in schedule.get('actions', [])
+                         if row['action'] == 'prepare_materials'}
+        for row in rows:
+            state = row['business_state']
+            reason = row['reason']
+            if state == 'HOLD' and not stale and row['email_id'] in material_wait:
+                group = 'Ожидают материалы'
+            elif state in {'STOP', 'HOLD'}:
+                group = state
+            elif row['status'] == 'COMPLETED':
+                group = 'Третье касание отправлено'
+            elif stale:
+                group, reason = 'HOLD', 'crm_preview_stale'
+            elif row.get('schedule_blocker'):
+                group, reason = 'HOLD', row['schedule_blocker']
+            elif row['status'] == 'READY':
+                group = 'Готовы ко второму' if row['stage'] == 'legal_red_team' else 'Готовы к третьему'
+                reason = 'crm_repeat_package_ready'
+            else:
+                group = 'Ожидают срока'
+            groups[group].setdefault(reason, []).append(row)
+            clients.setdefault(group, set()).add(row['account_id'])
+
+        total = len({row['account_id'] for row in rows})
+        content = f'<h1>Повторные касания</h1><p><strong>Всего клиентов {total}</strong> · '
+        content += ' · '.join(f'{label} {len(clients.get(label, ()))}'
+                              for label in groups if label != 'Третье касание отправлено') + '</p>'
+        counts = ' · '.join(f'{stage} касание Sent {sum(row["last_sent"] >= touch for row in rows)}'
+                            for touch, stage in enumerate(('Первое', 'Второе', 'Третье'), 1))
+        assigned = sum(bool(row.get('crm_send_at')) for row in rows)
+        content += f'<p>{counts} · Назначено в CRM {assigned}</p>'
+        mode = 'Симуляция' if schedule or local_preview else 'Только сверка'
+        content += f'<p>{mode} · Последняя успешная сверка EspoCRM ' + esc(checked) + '</p>'
+        if schedule and not stale:
+            next_check = timestamp(schedule.get('next_check_at'))
+            if next_check and next_check > datetime.now(timezone.utc):
+                content += '<p>Следующий проход ' + esc(next_check.astimezone(MOSCOW).strftime('%d.%m %H:%M МСК')) + '</p>'
+            elif local_preview:
+                content += '<p>Разовый проход</p>'
+            for stage, label in (('legal_red_team', 'Второе касание'), ('final_offer', 'Третье касание')):
+                future = [slot for value in schedule.get('slots', {}).get(stage, [])
+                          if (slot := timestamp(value)) and slot > datetime.now(timezone.utc)]
+                nearest = future[0].astimezone(MOSCOW).strftime('%d.%m %H:%M МСК') if future else 'нет'
+                planned = sum(row['status'] == 'PLAN' and row['stage'] == stage
+                              for row in schedule['assignments'].values())
+                content += f'<p>{label} · Ближайший свободный слот {nearest} · Резерв {len(future)} · Симуляция {planned}</p>'
+        if not report['primary_scope_verified']:
+            content += '<p>Часть исходных писем или привязок не подтверждена.</p>'
+        inbound = report.get('inbound_reconciliation', {})
+        content += '<p>' + esc(self.inbound_result(inbound)) + '</p>'
+        health = inbound.get('mail_health', {})
+        if health:
+            from control_mail_health import status_html
+
+            content += '<p>Mail Health · ' + ' · '.join(
+                status_html(protocol, health.get(protocol, {}).get('status')) for protocol in ('imap', 'smtp')
+            ) + '</p>'
+        imported = inbound.get('latest_imported_at')
+        if imported:
+            content += '<p>Последнее входящее в CRM ' + esc(imported) + ' UTC</p>'
+        if stale:
+            content += '<p>HOLD · Снимок устарел. Обновите предпросмотр EspoCRM.</p>'
+        for group, reasons in groups.items():
+            if not reasons:
+                continue
+            content += f'<h2>{group} · {len(clients[group])}</h2>'
+            for reason, entries in reasons.items():
+                content += (f'<details><summary>{esc(self.second_touch_reason(reason))} · {len(entries)}'
+                            '</summary><ul>')
+                for row in entries:
+                    label = row.get('organization') or row.get('recipient') or row['email_id']
+                    content += f"<li>{esc(label)} · CRM {esc(row['crm_status'])}"
+                    if row.get('last_sent'):
+                        content += f" · Отправлено касаний {esc(row['last_sent'])}"
+                    if row.get('crm_send_at'):
+                        content += ' · Слот ' + esc(row['crm_send_at']) + ' UTC'
+                    if row.get('last_sent') == 1 and row.get('crm_status') == 'Draft':
+                        content += ' · ' + link('/mailing/repeats/candidate/' + row['email_id'], 'Проверить передачу в EspoCRM')
+                    if row.get('last_sent') == 1 and row.get('crm_status') == 'Sent' and row.get('age_days', 0) >= 5:
+                        eid = row['email_id']
+                        original = packages.get(eid, {}).get('materials', {}).get('sent_proposal')
+                        diagnostic = diagnostics.get(eid, {})
+                        ready_pdf = (original and diagnostic.get('original') == original
+                                     and diagnostic.get('bundle', {}).get('pdf'))
+                        content += ' · ' + link('/mailing/repeats/candidate/' + eid,
+                                                 'PDF готов' if ready_pdf else 'Подготовка второго касания')
+                    if row['status'] == 'READY' and not stale:
+                        files = ', '.join(link(f"/mailing/repeats/{row['token']}/{index}.pdf", item['filename'])
+                                          for index, item in enumerate(row['attachments']))
+                        content += (f"<details><summary>Посмотреть письмо и вложения</summary>"
+                                    f"<p>{esc(row['recipient'])}</p>"
+                                    f"<p>{esc(row['subject'])}</p><pre>{esc(row['body'])}</pre>"
+                                    f"<p>{files}</p>")
+                        if not local_preview:
+                            content += f"<code>{esc(row['token'])}</code>"
+                        content += '</details>'
+                    content += '</li>'
+                content += '</ul></details>'
+        unmatched = inbound.get('unmatched', [])
+        if unmatched:
+            content += f'<details><summary>Несопоставленные входящие · {len(unmatched)}</summary><ul>'
+            for item in unmatched:
+                accounts = ', '.join(item['account_ids'])
+                scope = f'Клиенты CRM {esc(accounts)}' if accounts else 'Связанные клиенты не найдены'
+                reason = self.second_touch_reason(item['reason'])
+                content += f"<li>Email {esc(item['email_id'])} · {esc(reason)} · {scope}</li>"
+            content += '</ul></details>'
+        self.html(content)
+
+    def crm_repeat_pdf(self, token, index):
+        from control_mail_health import read, timestamp
+        from control_sales_dry_run import MAX_AGE
+        from control_second_touch import CRM_REPORT, Blocked
+        from src.lexradar.contact_materials import artifact
+
+        state = getattr(self.server, 'crm_repeat_state', None) or self.server.state_dir
+        report = read(state / CRM_REPORT)
+        checked = timestamp(report.get('checked_at'))
+        if (checked and timedelta(0) <= datetime.now(timezone.utc) - checked <= MAX_AGE
+                and report.get('root') == str(state)):
+            matches = [row for row in report.get('rows', []) if row['status'] == 'READY' and row['token'] == token]
+            if len(matches) == 1 and int(index) < len(matches[0]['attachments']):
+                try:
+                    data = artifact(state, matches[0]['attachments'][int(index)], 'pdf')
+                except (Blocked, OSError, ValueError):
+                    pass
+                else:
+                    return self.respond(200, data, 'application/pdf')
+        self.respond_json(404, {'error': 'repeat_attachment_unavailable'})
+
+    def second_touch_page(self, token=None, pdf_index=None):
+        from control_mail_health import read, timestamp
+        from control_inbound import SNAPSHOT
+        from control_second_touch import ADMISSION_REPORT, DOSSIER_REPORT, PILOTS, REPORT
+        from src.lexradar.contact_materials import artifact
+        from src.lexradar.contact_reservation import Blocked
+
+        report = read(self.server.state_dir / REPORT)
+        inbound = read(self.server.state_dir / SNAPSHOT)
+        live_current = (not report.get('refresh_failed') and inbound.get('status') == 'OK'
+                        and inbound.get('last_success') == report.get('inbound_reconciliation', {}).get('last_success'))
+        rows = report.get('rows', [])
+        now = datetime.now(timezone.utc)
+        ready = [row for row in rows if row.get('status') == 'READY']
+        current = [row for row in ready
+                   if (until := timestamp(row.get('evidence_valid_until'))) and now <= until
+                   and (not report.get('live_inbound') or live_current)]
+        if token:
+            row = next((row for row in ready if row.get('token') == token), None)
+            if row and pdf_index is not None:
+                try:
+                    raw = artifact(Path(report['root']), row['attachments'][int(pdf_index)], 'pdf')
+                except (Blocked, KeyError, IndexError, TypeError):
+                    self.respond_json(404, {'error': 'second_touch_pdf_unavailable'})
+                else:
+                    self.respond(200, raw, 'application/pdf')
+                return
+            if row:
+                back = '<p>' + link('/second-touch', 'Вернуться к комплектам') + '</p>'
+                content = back + '<h1>' + esc(row['subject']) + '</h1>'
+                content += '<p>Кому · ' + esc(row['recipient']) + '</p>' + row['body']
+                content += '<ul>'
+                for index, item in enumerate(row['attachments']):
+                    url = f'/second-touch/{token}/{index}.pdf'
+                    content += '<li>' + link(url, 'Открыть PDF · ' + item['filename']) + '</li>'
+                content += '</ul>'
+                if row in current and not report.get('live_inbound'):
+                    content += '<p>Токен для передачи черновика</p><p><code>' + esc(token) + '</code></p>'
+                elif row not in current:
+                    content += '<p role="status">Сверка устарела. Для передачи обновите предпросмотр.</p>'
+                self.html(content)
+                return
+            self.html('<h1>Комплект недоступен</h1>' + link('/second-touch', 'Вернуться к комплектам'), 404)
+            return
+        reasons = Counter(row['reason'] for row in rows if row.get('status') in {'HOLD', 'EXCLUDED'})
+        content = '<h1>Второе касание</h1><p>' + link('/mailing/repeats', 'Сверка EspoCRM и передача черновиков') + '</p>'
+        if report.get('refresh_failed'):
+            content += '<p role="status">HOLD · последняя попытка сверки CRM и INBOX завершилась ошибкой.</p>'
+        if inbound:
+            initial = inbound.get('initial')
+            if initial:
+                content += '<p>Начальная контрольная точка подтверждена · ' + esc(initial['confirmed_at']) + '</p>'
+            counts = inbound.get('counts', {})
+            content += '<h2>Входящие</h2><p>' + ' · '.join(
+                f'{label} {esc(counts.get(key, 0))}' for key, label in (
+                    ('processed', 'Обработано'), ('human_reply', 'Ответы'), ('refusal', 'Отказы'),
+                    ('temporary', 'Временные недоставки'), ('permanent', 'Постоянные недоставки'),
+                    ('historical', 'Исторические'), ('service', 'Служебные'),
+                    ('auto_reply', 'Автоответы'), ('unrelated', 'Посторонние'), ('unknown', 'На сверке'),
+                )) + '</p>'
+            content += '<p>Последняя успешная сверка INBOX с CRM · ' + esc(inbound.get('last_success') or '—') + '</p>'
+            if inbound.get('status') == 'HOLD':
+                content += '<p role="status">Допуск приостановлен · ' + esc(self.inbound_result(inbound)) + '</p>'
+                if inbound.get('reason') in {'inbound_history_discontinuity', 'inbound_recovery_pending_recheck'}:
+                    content += '<p>' + link('/autonomous', 'Открыть почтовую контрольную точку') + '</p>'
+                if inbound.get('reason') == 'inbound_crm_email_coverage_mismatch':
+                    gaps = inbound.get('import_coverage', {})
+                    content += '<p>' + ' · '.join(
+                        f'{label} {esc(gaps[key])}' for key, label in (
+                            ('archived_without_inbox_match', 'В архиве CRM без пары в INBOX'),
+                            ('inbox_matches_outside_archive', 'Совпадения вне архива CRM'),
+                            ('classified_without_verified_import', 'Классифицировано без подтверждённого импорта'),
+                        ) if gaps.get(key)
+                    ) + '</p>'
+            items = inbound.get('operator_items', [])
+            if items:
+                content += '<details><summary>Входящие на сверке</summary><ul>'
+                content += ''.join(
+                    f"<li>UID {esc(item['uid'])} · Email {esc(item['email_id'] or '—')} · "
+                    f"{esc(item.get('message_date') or '—')} · {esc(item.get('type') or '—')} · "
+                    f"{esc(item.get('detail') or item.get('reason') or '—')} · "
+                    f"затронуто организаций: {esc(item.get('affected_accounts', 0))}</li>"
+                    for item in items) + '</ul></details>'
+        if not report:
+            self.html(content + '<p>Запустите операторскую GET-сверку для просмотра кандидатов.</p>')
+            return
+        content += f'<p>Кандидаты · {len(rows)} · готовые комплекты · {len(ready)} · актуальный допуск · {len(current)} · HOLD · {sum(reasons.values())}</p>'
+        content += '<p>Последняя сверка · ' + esc(report.get('checked_at', '—')) + '</p>'
+        if progress := report.get('progress'):
+            content += '<p>Подготовка клиентов {}/{} · запросов CRM {} · {} с</p>'.format(
+                *(esc(progress.get(key, '—')) for key in ('processed', 'total', 'crm_requests', 'elapsed_seconds')))
+        if reasons:
+            content += '<ul>' + ''.join(f'<li>{esc(reason)} · {count}</li>'
+                                        for reason, count in reasons.most_common()) + '</ul>'
+        if ready:
+            content += '<ul>'
+            for row in ready:
+                label = row['organization'] + ' · ' + row['recipient'] + f" · {row['age_days']} дн."
+                content += '<li>' + link('/second-touch/' + row['token'], label)
+                content += (' · HOLD · сверка устарела' if row not in current else
+                            ' · GO · допустимый срок, проверены входящие, исходное КП, материалы и вложения') + '</li>'
+            content += '</ul>'
+        held = [row for row in rows if row.get('status') in {'HOLD', 'EXCLUDED'}]
+        if held:
+            admission = read(self.server.state_dir / ADMISSION_REPORT)
+            diagnostics = read(self.server.state_dir / DOSSIER_REPORT).get('rows', {})
+            packages = {p['email_id']: p for p in admission.get('rows', [])}
+            pilots = [row for row in held if diagnostics.get(row['email_id'], {}).get('domain') in PILOTS]
+            if pilots:
+                content += '<h2>Пилотные комплекты</h2><ul>' + ''.join(
+                    '<li>' + link('/second-touch/candidate/' + row['email_id'],
+                                  diagnostics[row['email_id']]['domain']) + '</li>' for row in pilots
+                ) + '</ul>'
+            groups = {}
+            for row in held:
+                eid = row['email_id']
+                package = packages.get(eid, {})
+                saved = diagnostics.get(eid, {})
+                site = package.get('materials', {}).get('variables', {}).get('site_url', '')
+                label = saved.get('domain') or site or row.get('organization') or eid
+                reason = row['reason']
+                item = '<li>' + link('/second-touch/candidate/' + eid, label)
+                item += f" · Второе касание · {row['age_days']} дн."
+                if saved.get('bundle'):
+                    item += ' · внутренний комплект'
+                groups.setdefault(reason, []).append(item + '</li>')
+            for reason, entries in groups.items():
+                content += (f'<details><summary>{esc(self.second_touch_reason(reason))} · {len(entries)}</summary><ul>'
+                            + ''.join(entries) + '</ul></details>')
+        self.html(content)
+
+    @staticmethod
+    def second_touch_reason(reason):
+        return {
+            'saved_dossier_missing': 'В сохранённой сверке досье не было привязано',
+            'proposal_dossier_binding_missing': 'Не подтверждена связь с исходным письмом и КП',
+            'proposal_dossier_files_missing': 'Файлы исходного КП или досье отсутствуют',
+            'proposal_dossier_identity_conflict': 'Домен или адресат расходится с журналом экспорта',
+            'proposal_dossier_evidence_conflict': 'Противоречивые данные о происхождении КП',
+            'proposal_dossier_integrity_unverified': 'Целостность досье не подтверждена',
+            'stress_test_not_generated': 'Стресс-тест ещё не подготовлен',
+            'no_supported_audit_episodes': 'В досье нет эпизодов, подтверждённых для сценария',
+            'stress_test_render_failed': 'Chromium не сформировал PDF',
+            'html_pdf_render_failed': 'Chromium не сформировал PDF',
+            'stress_test_pdf_unavailable': 'PDF ещё не сформирован',
+            'stress_test_internal_review_pending': 'Стресс-тест ожидает юридической проверки',
+            'contact_eligibility_unverified': 'Коммерческий допуск для этого документа не подтверждён',
+            'rag_failed': 'Юридическая проверка RAG не пройдена',
+            'second_touch_attachments_outdated': 'Срок изменился. Подготовьте PDF повторно для обновления комплекта',
+            'individual_stage_review_unconfirmed': 'Нужна индивидуальная проверка комплекта',
+            'human_reply': 'Клиент ответил',
+            'refusal': 'Клиент отказался от контакта',
+            'unscoped_crm_inbound': 'В CRM есть входящее письмо с неустановленной областью риска',
+            'inbound_history_discontinuity': 'Требуется подтверждение новой почтовой точки',
+            'inbound_crm_email_coverage_mismatch': 'Импорт входящих в EspoCRM не подтверждён',
+            'inbound_mail_health_unavailable': 'Mail Health не подтверждает доступность почты',
+            'inbound_coverage_stale_or_unconfirmed': 'Нужна свежая проверка почты',
+            'inbound_classification_unconfirmed': 'Нужно сверить связь входящего письма с клиентом',
+            'inbound_no_client_match': 'Нет связи с известным клиентом или исходящим письмом',
+            'inbound_original_not_confirmed': 'Не подтверждено исходящее письмо',
+            'inbound_message_kind_unconfirmed': 'Не определён тип входящего письма',
+            'inbound_binding_conflict': 'Адресат или привязка к клиенту не подтверждены',
+            'inbound_dsn_details_unconfirmed': 'Не подтверждены реквизиты уведомления о недоставке',
+            'crm_repeat_package_ready': 'Комплект готов к проверке',
+            'third_coupon_send_date_unconfirmed': 'Нельзя подтвердить срок купона от фактической отправки',
+            'crm_preview_stale': 'Снимок EspoCRM устарел',
+            'imap_not_fresh_ok': 'Mail Health не подтверждает доступность входящей почты',
+            'smtp_not_fresh_ok': 'Mail Health не подтверждает доступность исходящей почты',
+            'duplicate_recipient_history': 'На этот адрес уже есть другое письмо в CRM',
+            'before_five_calendar_days': 'Пять календарных дней ещё не прошли',
+            'repeat_email_exists': 'В CRM уже есть письмо для этого касания',
+            'repeat_transfer_history_unconfirmed': 'Связь повторного письма с исходным КП не подтверждена',
+            'lawful_contact_unconfirmed': 'Основание для контакта не подтверждено',
+            'stage_permission_unconfirmed': 'Основание для второго касания не подтверждено',
+            'legal_review_or_render_hold': 'Нет юридического допуска для PDF сценария',
+            'selected_package_not_previewed': 'Организация отсутствует в сохранённой сверке EspoCRM',
+            'selected_package_changed_or_held': 'Комплект или допуск изменился. Откройте свежий предпросмотр.',
+            'saved_transfer_package_changed': 'Сохранённая попытка относится к другому комплекту или подключению. Нужна ручная сверка.',
+            'previous_draft_intent_requires_manual_reconciliation': 'Предыдущая попытка требует ручной сверки письма в EspoCRM.',
+            'repeat_transfer_history_invalid': 'Журнал передачи не читается. Нужна ручная сверка.',
+            'repeat_draft_state_changed': 'Сохранённое письмо изменилось в EspoCRM. Нужна ручная сверка.',
+            'second_touch_attachments_outdated': 'Комплект вложений устарел. Обновите сверку и проверьте PDF.',
+            'existing_subject_requires_reconciliation': 'В EspoCRM найдено письмо с такой темой. Нужна ручная сверка.',
+            'crm_attachments_unconfirmed': 'EspoCRM не подтвердила состав или содержимое вложений.',
+            'crm_unscheduled_draft_unconfirmed': 'EspoCRM не подтвердила статус Draft с пустым sendAt.',
+            'third_sent': 'Отправка подтверждена в CRM',
+            'unknown_stop_facts': 'Не подтверждены сведения о действующем запрете или работе с клиентом',
+            'mail_health_stale_during_reconciliation': 'Проверка Mail Health устарела во время сверки',
+            'primary_scope_unverified': 'Есть исходные письма с неподтверждённой привязкой к КП',
+            'account_opt_out': 'Для организации в CRM отключены письма',
+            'account_opt_out_or_invalid_address': 'В CRM указан отказ или недействительный адрес',
+            'invalid_address': 'Адрес получателя недействителен',
+            'review_email_history_changed': 'В CRM есть письмо без подтверждённой связи с этим КП',
+            'dsn_permanent': 'Постоянная недоставка',
+            'dsn_temporary': 'Временная недоставка',
+            'call_interested': 'Клиент заинтересован, работу ведёт оператор',
+            'local_action_requires_review': 'Нужно сверить действие оператора',
+        }.get(reason, reason)
+
+    def second_touch_draft_post(self, email_id, token, crm_only):
+        from control_second_touch import Blocked, Hold, create_second_draft
+
+        back = ('/mailing/repeats/candidate/' + email_id if crm_only
+                else '/second-touch/candidate/' + email_id + '/technical')
+        if not getattr(self.server, 'second_touch_draft_confirmed', False):
+            return self.html('<p>Передача в EspoCRM заблокирована до стендовой приёмки.</p>'
+                             + link(back, 'Вернуться к комплекту'), 409)
+        try:
+            create_second_draft(self.server.state_dir, email_id, token)
+        except Blocked as exc:
+            detail = self.second_touch_reason(str(exc))
+        except BlockingIOError:
+            detail = 'Идёт сверка или передача. Откройте карточку повторно.'
+        except Hold as exc:
+            detail = self.crm_batch_reason(str(exc))
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            detail = 'Не удалось прочитать или сохранить данные сверки и журнал передачи.'
+        else:
+            return self.redirect_crm_batch(back)
+        return self.html('<h1>Передача в EspoCRM приостановлена</h1><p role="alert">' + esc(detail)
+                         + '</p>' + link(back, 'Вернуться к комплекту'), 409)
+
+    def second_touch_draft_controls(self, state, email_id, scope, writable):
+        from control_mail_health import timestamp
+        from control_second_touch import (Blocked, draft_target, second_draft_status, verified_draft_id)
+
+        reason = None
+        try:
+            report, row, _, entry = second_draft_status(state, email_id)
+            origin = draft_target()
+            if identifier := verified_draft_id(entry, origin):
+                url = origin.removesuffix('/api/v1/') + '/#Email/view/' + identifier
+                return '<p role="status">Передача подтверждена · ' + link(url, 'Открыть письмо в EspoCRM') + '</p>'
+            if 'email' in entry.get('steps', {}):
+                reason = 'previous_draft_intent_requires_manual_reconciliation'
+            elif not report.get('primary_scope_verified'):
+                reason = 'primary_scope_unverified'
+            elif row['status'] != 'READY' or row.get('stage') != 'legal_red_team':
+                reason = row['reason']
+            elif row.get('schedule_blocker'):
+                reason = row['schedule_blocker']
+            elif not (expiry := timestamp(row.get('evidence_valid_until'))) or expiry <= datetime.now(timezone.utc):
+                reason = 'crm_preview_stale'
+        except Blocked as exc:
+            reason = str(exc)
+        except (OSError, ValueError, TypeError, KeyError):
+            reason = 'repeat_transfer_history_invalid'
+        if reason or not writable or not getattr(self.server, 'second_touch_draft_confirmed', False):
+            detail = (self.second_touch_reason(reason) if reason else 'Доступен только просмотр.' if not writable
+                      else 'Требуется подтверждение стендовой приёмки.')
+            return ('<p role="status">Передача в EspoCRM заблокирована · ' + esc(detail) + '</p>'
+                    '<button disabled>Создать черновик в EspoCRM</button>')
+        files = ', '.join(link(f"/mailing/repeats/{row['token']}/{index}.pdf", item['filename'])
+                          for index, item in enumerate(row['attachments']))
+        return ('<details><summary>Письмо с допуском к передаче</summary>'
+                + '<p>' + esc(row['recipient']) + ' · ' + esc(row['subject']) + '</p>' + row['body']
+                + '<p>' + files + '</p></details>'
+                + '<form method="post" action="/second-touch/draft">'
+                + f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
+                + f'<input type="hidden" name="email_id" value="{esc(email_id)}">'
+                + f'<input type="hidden" name="scope" value="{scope}">'
+                + f'<input type="hidden" name="preview" value="{esc(row["token"])}">'
+                + '<button>Создать черновик в EspoCRM</button></form>')
+
+    def second_touch_technical(self, email_id, file=None, *, simulate=None, prepare=False, crm_only=False):
+        from control_mail_health import read
+        from control_second_touch import (DOSSIER_REPORT, artifact, prepare_second_touch, saved_admission,
+                                          simulate_technical_transfer, technical_preview)
+        from src.lexradar.collector.network import CollectionError
+        from src.lexradar.contact_reservation import Blocked
+        from src.lexradar.espo_export import Hold
+
+        scope = 'crm' if crm_only else 'local'
+        repeat_state = getattr(self.server, 'crm_repeat_state', None)
+        state = (repeat_state or self.server.state_dir) if crm_only else self.server.state_dir
+        writable = (state == self.server.state_dir and not getattr(self.server, 'maintenance', False)
+                    and not getattr(self.server, 'local_crm_repeat', False))
+        base = ('/mailing/repeats/candidate/' if crm_only else '/second-touch/candidate/') + email_id
+        technical = base if crm_only else base + '/technical'
+        back = '<p>' + link('/mailing/repeats' if crm_only else base, 'Вернуться к комплектам') + '</p>'
+        if (prepare or simulate is not None) and not writable:
+            return self.html(back + '<p>Доступен только просмотр.</p>', 405)
+        content = back + '<h1>Техническая подготовка второго касания</h1>'
+        if not file:
+            content += self.second_touch_draft_controls(state, email_id, scope, writable)
+        count = None
+        try:
+            preview, admission = saved_admission(state, crm_only=crm_only)
+            rows = [row for row in preview['rows'] if row['email_id'] == email_id]
+            packages = [item for item in admission['rows'] if item['email_id'] == email_id]
+            if len(rows) != 1 or len(packages) != 1:
+                raise Blocked('individual_package_missing_or_incomplete')
+            row, saved = rows[0], packages[0]
+            variables = saved.get('materials', {}).get('variables', {})
+            content += '<p>' + esc(variables.get('organization_name') or email_id) + ' · ' + esc(row.get('recipient') or '—') + '</p>'
+            content += ('<p>Допуск по последней сверке CRM · ' + esc(row['status']) + ' · '
+                        + esc(self.second_touch_reason(row['reason'])) + '</p>')
+            fields = (
+                f'<input type="hidden" name="csrf" value="{esc(getattr(self.server, "csrf_token", ""))}">'
+                f'<input type="hidden" name="email_id" value="{esc(email_id)}">'
+                f'<input type="hidden" name="scope" value="{scope}">')
+            can_prepare = (writable and saved.get('stage') == 'legal_red_team'
+                           and saved.get('dossier_status') == 'matched' and row.get('age_days', 0) >= 5
+                           and (not crm_only or row.get('last_sent') == 1 and row.get('crm_status') == 'Sent'))
+            if can_prepare:
+                content += ('<form method="post" action="/second-touch/prepare">' + fields
+                            + '<button>Подготовить PDF</button></form>')
+            if prepare:
+                if not can_prepare:
+                    raise Blocked('individual_package_missing_or_incomplete')
+                prepare_second_touch(state, email_id, crm_only=crm_only)
+                return self.redirect_crm_batch(technical)
+            diagnostic = read(state / DOSSIER_REPORT).get('rows', {}).get(email_id, {})
+            if diagnostic.get('original') == saved.get('materials', {}).get('sent_proposal'):
+                reasons = diagnostic.get('bundle', {}).get('blockers', [])
+                if diagnostic.get('generation_error'):
+                    reasons = [*reasons, diagnostic['generation_error']]
+                if reasons:
+                    content += '<ul>' + ''.join('<li>' + esc(self.second_touch_reason(reason)) + '</li>'
+                                                 for reason in reasons) + '</ul>'
+            package = technical_preview(state, email_id, crm_only=crm_only)
+            if file:
+                record = {'original.pdf': package['original'], 'stress-test.pdf': package['attachments'][0],
+                          'internal.html': package['html']}[file]
+                if file.endswith('.pdf'):
+                    return self.respond(200, artifact(state, record, 'pdf'), 'application/pdf')
+                raw = read_file(state, record['path'], 8_000_000)
+                from control_second_touch import digest
+                if digest(raw) != record['sha256']:
+                    raise Blocked('internal_sources_changed')
+                return self.respond(200, raw, 'text/html; charset=utf-8')
+            if simulate is not None:
+                if not hmac.compare_digest(simulate, package['token']):
+                    raise Blocked('technical_preview_changed')
+                count = simulate_technical_transfer(state, package)
+        except (Blocked, CollectionError, Hold, OSError, ValueError, TypeError, KeyError) as exc:
+            if file:
+                return self.respond_json(404, {'error': 'individual_material_unavailable'})
+            detail = str(exc) if isinstance(exc, Blocked) else type(exc).__name__
+            message = 'Симуляция приостановлена' if simulate is not None else 'PDF комплекта недоступен'
+            return self.html(content + '<p>' + message + ' · '
+                             + esc(self.second_touch_reason(detail)) + '</p>', 409 if prepare or simulate else 200)
+        content += '<p>PDF готов · юридический статус ' + esc(package['legal_status']) + '</p>'
+        content += '<ul>'
+        for filename, title in (('original.pdf', 'Исходное КП'), ('stress-test.pdf', 'PDF стресс-теста'),
+                                ('internal.html', 'HTML стресс-теста')):
+            content += '<li>' + link(technical + '/' + filename, title) + '</li>'
+        content += '</ul><p>Вложения · ' + esc(', '.join(item['filename'] for item in package['attachments'])) + '</p>'
+        content += '<h2>' + esc(package['subject']) + '</h2>' + package['body']
+        if count is not None:
+            content += f'<p role="status">Симуляция CRM пройдена. Локальный Draft без слота, проверено вложений · {count}.</p>'
+        if writable:
+            content += (
+                '<form method="post" action="/second-touch/simulate">'
+                + fields +
+                f'<input type="hidden" name="preview" value="{esc(package["token"])}">'
+                '<button>Симулировать передачу в CRM</button></form>')
+        return self.html(content)
+
+    def second_touch_candidate(self, email_id, file=None):
+        from control_mail_health import read
+        from control_results import read_file
+        from control_second_touch import (ADMISSION_REPORT, DOSSIER_REPORT, OPERATOR_APPROVALS, REPORT,
+                                          artifact, digest, ui_approval_package)
+        from src.lexradar.legal_red_team import (APPROVED_COVER, APPROVED_SHA256, APPROVED_TEMPLATE,
+                                                 COVER_SHA256, cover_letter)
+        from src.lexradar.contact_reservation import Blocked
+
+        state = self.server.state_dir
+        report, admission = read(state / REPORT), read(state / ADMISSION_REPORT)
+        row = next((r for r in report.get('rows', []) if r.get('email_id') == email_id), None)
+        package = next((r for r in admission.get('rows', []) if r.get('email_id') == email_id), {})
+        if (row is None or report.get('checked_at') != admission.get('checked_at')
+                or report.get('root') != admission.get('root') or admission.get('root') != str(state)):
+            self.respond_json(404, {'error': 'individual_package_unavailable'})
+            return
+        materials = package.get('materials', {})
+        diagnostic = read(state / DOSSIER_REPORT).get('rows', {}).get(email_id, {})
+        original = materials.get('sent_proposal')
+        dossier = materials.get('dossier') or diagnostic.get('dossier')
+        same_original = bool(original and diagnostic.get('original') == original)
+        bundle = (diagnostic.get('bundle', {}) if same_original
+                  and diagnostic.get('dossier') == dossier else {})
+        reviewed_pdf = materials.get('stress_test_pdf')
+        try:
+            if (not dossier or digest(read_file(state, dossier['path'], 20_000_000)) != dossier['sha256']
+                    or digest(APPROVED_TEMPLATE.read_bytes()) != APPROVED_SHA256
+                    or digest(APPROVED_COVER.read_bytes()) != COVER_SHA256):
+                raise Blocked('internal_sources_changed')
+        except (Blocked, OSError, ValueError, KeyError, TypeError):
+            bundle, reviewed_pdf = {}, None
+        files = {'original.pdf': original, 'stress-test.pdf': reviewed_pdf or bundle.get('pdf'),
+                 'internal.html': bundle.get('html'), 'checklist.html': bundle.get('checklist_html')}
+        if file:
+            try:
+                record = files[file]
+                if file.endswith('.pdf'):
+                    raw = artifact(state, record, 'pdf')
+                else:
+                    raw = read_file(state, record['path'], 10 * 1024 * 1024)
+                    if digest(raw) != record['sha256']:
+                        raise Blocked('internal_render_html_changed')
+            except (Blocked, OSError, ValueError, KeyError, TypeError):
+                self.respond_json(404, {'error': 'individual_material_unavailable'})
+            else:
+                self.respond(200, raw, 'application/pdf' if file.endswith('.pdf') else 'text/html; charset=utf-8')
+            return
+        base = '/second-touch/candidate/' + email_id
+        variables = materials.get('variables', {})
+        content = '<p>' + link('/second-touch', 'Вернуться к комплектам') + '</p>'
+        content += '<h1>' + esc(variables.get('organization_name') or email_id) + '</h1>'
+        content += ('<p>' + esc(variables.get('site_url') or '—') + ' · ' + esc(row.get('recipient') or '—')
+                    + f" · {row['age_days']} дн.</p>")
+        content += ('<p>Допуск · ' + esc(row.get('status')) + ' · '
+                    + esc(self.second_touch_reason(row.get('reason') or '—')) + '</p>')
+        status = package.get('dossier_status') or (diagnostic.get('status') if same_original else None)
+        content += '<p>Связь КП с досье · ' + esc('подтверждена' if status == 'matched'
+                                                  else self.second_touch_reason(status or '—')) + '</p>'
+        validation = materials.get('legal_validation', {})
+        content += '<p>Юридическая проверка · ' + esc(validation.get('status') or bundle.get('status') or 'ожидается') + '</p>'
+        if (status == 'matched' and row['age_days'] >= 5) or bundle:
+            content += '<p>' + link(base + '/technical', 'Подготовка PDF и симуляция черновика EspoCRM') + '</p>'
+        if bundle:
+            content += '<p>Внутренний сценарий · эпизодов ' + esc(bundle.get('supported_episodes')) + '</p>'
+            content += '<p>' + esc(', '.join(bundle.get('blockers', []))) + '</p>'
+        content += '<ul>'
+        for filename, title in (('original.pdf', 'Фактически отправленное КП'),
+                                ('stress-test.pdf', 'PDF стресс-теста'),
+                                ('internal.html', 'Внутренний HTML стресс-теста'),
+                                ('checklist.html', 'Внутренний чек-лист')):
+            if files[filename]:
+                content += '<li>' + link(base + '/' + filename, title) + '</li>'
+        content += '</ul>'
+        attachment_names = bundle.get('planned_attachments') or (
+            ['Стресс-тест'] + (['Исходное КП'] if row['age_days'] >= 15 else []))
+        content += '<p>Планируемые вложения · ' + esc(', '.join(attachment_names)) + '</p>'
+        recorded = read(state / OPERATOR_APPROVALS).get(email_id, {}).get('legal_red_team', {})
+        if recorded and recorded.get('content_sha256') == package.get('content_sha256'):
+            content += '<p>Индивидуальная проверка записана · ' + esc(recorded.get('checked_at')) + '</p>'
+            if recorded.get('valid_until'):
+                content += '<p>Действует до · ' + esc(recorded['valid_until']) + '</p>'
+        try:
+            approvable = ui_approval_package(state, email_id)
+            filenames = [Path(reviewed_pdf['path']).name]
+            if 'sent_proposal' in approvable['attachments_sha256']:
+                filename = approvable.get('original_filename')
+                if not filename:
+                    raise Blocked('attachment_filename_unverified')
+                filenames.append(filename)
+            subject, body = cover_letter(
+                APPROVED_COVER.read_bytes(), variables['organization_name'], variables['site_url'],
+                filenames, phone=variables.get('contact_phone', ''), address=variables.get('contact_email', ''),
+            )
+        except (Blocked, OSError, ValueError, KeyError, TypeError):
+            if bundle:
+                content += '<p>Следующий шаг · проверить применимые нормы и санкции по эпизодам.'
+                if not bundle.get('pdf'):
+                    content += ' Сформировать и проверить PDF в Chromium.'
+                content += '</p>'
+        else:
+            if not getattr(self.server, 'maintenance', False):
+                content += (
+                    '<h2>' + esc(subject) + '</h2>' + body +
+                    '<form method="post" action="/second-touch/approve">'
+                    f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
+                    f'<input type="hidden" name="email_id" value="{esc(email_id)}">'
+                    f'<input type="hidden" name="content" value="{esc(approvable["content_sha256"])}">'
+                    '<label>Оператор <input name="operator" required maxlength="120"></label>'
+                    '<label>Основание индивидуальной проверки <input name="source" required maxlength="500"></label>'
+                    '<label><input type="checkbox" name="confirm" value="yes" required> '
+                    'Проверены адресат, содержание, исходное КП и состав вложений</label>'
+                    '<label><input type="checkbox" name="stops" value="yes" required> '
+                    'Проверены переговоры, договор, отзыв, запрет, HOLD, смена адреса и дубли</label>'
+                    '<button>Записать индивидуальную проверку</button></form>')
+        self.html(content)
+
+    @staticmethod
+    def inbound_result(inbound):
+        reason = inbound.get('reason')
+        if inbound.get('status') == 'OK':
+            return ('Требуется действие · часть писем нужно сопоставить с клиентами.'
+                    if reason == 'inbound_candidate_holds' else 'Почта проверена.')
+        failure = inbound.get('failure') or {}
+        detail = failure.get('reason')
+        stage = failure.get('stage')
+        if detail in {
+            'watermark_status_not_ok', 'watermark_timestamp_outside_window',
+            'watermark_mailbox_mismatch', 'watermark_inventory_mismatch',
+            'invalid_watermark_or_review',
+        } or (detail or '').startswith('watermark_missing_field '):
+            return {
+                'watermark_status_not_ok': 'EspoCRM не подтвердила состояние INBOX водяным знаком.',
+                'watermark_timestamp_outside_window': 'Время водяного знака EspoCRM вышло за окно сверки.',
+                'watermark_mailbox_mismatch': 'Водяной знак EspoCRM получен для другого ящика или папки.',
+                'watermark_inventory_mismatch': 'Список UID в EspoCRM расходится с фактическим INBOX.',
+            }.get(detail, 'Водяной знак EspoCRM неполон или имеет неверный формат.')
+        if stage in {'Inbound Watermark API', 'CRM Email'}:
+            source = 'водяной знак INBOX' if stage == 'Inbound Watermark API' else 'список писем'
+            return f'Не удалось получить {source} из EspoCRM ({detail}).'
+        if stage in {'DNS', 'TCP', 'TLS', 'IMAP AUTH', 'IMAP greeting and capabilities',
+                     'EXAMINE INBOX', 'IMAP fetch and parse', 'EXAMINE INBOX recheck'}:
+            problem = {
+                'DNS': 'Не удалось определить адрес IMAP-сервера.',
+                'TCP': 'Не удалось подключиться к IMAP-серверу.',
+                'TLS': 'Не удалось установить защищённое соединение с IMAP.',
+                'IMAP AUTH': 'Не удалось войти в почтовый ящик по IMAP.',
+            }
+            return problem.get(stage, 'Не удалось полностью прочитать INBOX по IMAP.')
+        return {
+            'inbound_history_discontinuity': 'Требуется действие · подтвердите новую контрольную точку.',
+            'inbound_recovery_pending_recheck': 'Требуется действие · завершите сверку после подтверждения.',
+            'inbound_history_attestation_required': 'Требуется действие · настройте начальную контрольную точку.',
+            'inbound_risk_scope_unconfirmed': 'Требуется действие · уточните, к кому относятся спорные письма.',
+            'inbound_crm_email_coverage_mismatch': 'Обнаружена ошибка · проверьте импорт входящих в EspoCRM.',
+            'inbound_mail_health_unavailable': 'Обнаружена ошибка · Mail Health не подтверждает доступность почты.',
+            'inbound_configuration_missing': 'Требуется действие · настройте сверку почтового ящика.',
+            'crm_api_key_missing': 'Для сверки отсутствует ключ API EspoCRM.',
+            'inbound_reconciliation_busy': 'Другой процесс уже сверяет почту.',
+            'inbound_coverage_stale_or_unconfirmed': 'Совпадение водяного знака EspoCRM с INBOX не подтверждено.',
+        }.get(reason, 'Обнаружена ошибка · сверка почты недоступна.' if reason
+              else 'Требуется действие · запустите почтовую сверку.')
+
+    def autonomous_page(self, *, notice='', operator='', http_status=200):
+        import control_autonomous as autonomous
+        import control_mail_health as health
+
+        report = health.read(self.server.state_dir / autonomous.REPORT)
+        mail = health.read(self.server.state_dir / 'mail-health.json')
+        from control_inbound import SNAPSHOT, recovery_version
+        from src.lexradar.contact_inbound import FRESH
+
+        recheck = getattr(self.server, 'inbound_recheck', None)
+        progress = recheck.progress if recheck else None
+        self.refresh_seconds = None
+        recovery_form = False
+        inbound = health.read(self.server.state_dir / SNAPSHOT)
+        now = datetime.now(timezone.utc)
+
+        def observed(value):
+            when = health.timestamp(value)
+            if not when or when > now:
+                return 'нет данных'
+            age = int((now - when).total_seconds())
+            local = when.astimezone(ZoneInfo('Europe/Moscow'))
+            return f'{local:%d.%m %H:%M} МСК · {age} с назад'
+
+        mode = report.get('mode', 'read-only')
+        content = '<h1>Автономный цикл</h1><p>Режим ' + esc(mode) + ' · запись в CRM заблокирована.</p>'
+        content += '<p>Последняя попытка: ' + observed(report.get('attempted_at')) + '</p>'
+        content += notice
+        phase = progress[0] if progress else None
+        if recheck or inbound:
+            content += '<h2>Почтовая сверка</h2>'
+            content += '<p>' + ' · '.join(
+                health.status_html(protocol, health.status(mail, protocol, now))
+                for protocol in ('smtp', 'imap')
+            ) + '</p>'
+            if phase == 'running':
+                content += '<p role="status">Идёт сверка INBOX и импорта в EspoCRM.</p>'
+                self.refresh_seconds = 2
+            elif phase == 'failed':
+                content += '<p role="alert">Обнаружена ошибка · запустите сверку повторно.</p>'
+            else:
+                checked = health.timestamp(inbound.get('last_success'))
+                current = inbound
+                if phase == 'done' and 'last_success' not in progress[1]:
+                    current = progress[1]
+                message = self.inbound_result(current)
+                if current.get('status') == 'OK' and (not checked or not checked <= now <= checked + FRESH):
+                    message = 'Требуется действие · обновите почтовую сверку.'
+                content += '<p role="status">' + esc(message) + '</p>'
+                if ((inbound.get('checkpoint') or {}).get('broken_history')
+                        and inbound.get('reason') != 'inbound_history_discontinuity'):
+                    content += '<p>В контрольной точке зафиксирован разрыв истории INBOX.</p>'
+            if recheck and not self.refresh_seconds and not getattr(self.server, 'maintenance', False):
+                content += self.form('/autonomous/recheck-inbound', 'Проверить почту', confirm=False)
+            proposal = inbound.get('recovery_preview')
+            if inbound.get('reason') == 'inbound_crm_email_coverage_mismatch':
+                gaps = inbound.get('import_coverage', {})
+                content += '<p>Расхождения импорта · ' + esc(' · '.join(
+                    f'{key} {value}' for key, value in gaps.items() if value)) + '</p>'
+            if proposal and phase not in {'running', 'failed'}:
+                checked = proposal['checked_at']
+                content += '<p>Сверка · ' + observed(checked) + '</p><ul>'
+                baseline = proposal['baseline']
+                content += f'<li>UIDVALIDITY {esc(baseline["uidvalidity"])} · UIDNEXT {esc(baseline["uidnext"])}</li>'
+                for title, key in (('INBOX', 'counts'), ('Архив CRM', 'archive_counts'),
+                                   ('Покрытие импорта', 'import_coverage')):
+                    metrics = ' · '.join(f'{key} {value}' for key, value in proposal[key].items())
+                    content += '<li>' + esc(title + ' · ' + metrics) + '</li>'
+                content += f'<li>Адресов с постоянной недоставкой · {esc(proposal["permanent_stop_addresses"])}</li></ul>'
+                if proposal['unscoped_hold']:
+                    content += '<p>Есть неоднозначные сообщения без привязки к организации. Общий HOLD сохранится.</p>'
+                checked_at = health.timestamp(checked)
+                if (checked_at and checked_at <= now <= checked_at + FRESH
+                        and not getattr(self.server, 'maintenance', False)):
+                    recovery_form = True
+                    content += (
+                        '<form method="post" action="/autonomous/recover-inbound">'
+                        f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
+                        f'<input type="hidden" name="version" value="{esc(json.dumps(recovery_version(inbound)))}">'
+                        f'<label>Оператор <input name="operator" value="{esc(operator)}" required maxlength="120"></label>'
+                        '<label><input type="checkbox" name="confirm" value="yes" required> '
+                        'Я проверил доступные свидетельства и принимаю риск утраченных сообщений, '
+                        'включая возможные ответы, отказы и недоставки.</label>'
+                        '<button>Подтвердить новую контрольную точку</button></form>')
+                else:
+                    content += '<p>Подтверждение доступно в обычном режиме после свежей сверки.</p>'
+        if history := inbound.get('recovery_history'):
+            content += '<details><summary>История восстановлений</summary><ul>'
+            for entry in reversed(history):
+                baseline = entry['baseline']
+                content += '<li>' + esc(
+                    f"{entry['operator']} · {observed(entry['accepted_at'])} · "
+                    f"UIDVALIDITY {baseline['uidvalidity']} · UIDNEXT {baseline['uidnext']}") + '</li>'
+            content += '</ul></details>'
+
+        checked = health.timestamp(report.get('crm_checked_at'))
+        crm_age = observed(report.get('crm_checked_at'))
+        if checked and (now - checked > autonomous.INTERVAL
+                        or 'counts' not in report):
+            crm_age += ' · данные устарели'
+        content += '<p>Последняя успешная сверка CRM: ' + crm_age + '</p>'
+        content += '<p>Последняя попытка проверки почты: ' + observed(mail.get('attempted_at')) + '</p>'
+        next_check = health.timestamp(report.get('next_check_at'))
+        if next_check and getattr(self.server, 'autonomous_enabled', False):
+            content += f"<p>Следующая сверка около {next_check.astimezone(ZoneInfo('Europe/Moscow')):%d.%m %H:%M} МСК</p>"
+        mail_ok = True
+        for protocol in ('smtp', 'imap'):
+            status = health.status(mail, protocol, now)
+            mail_ok &= status == 'OK'
+            when = observed(mail.get(protocol, {}).get('checked_at'))
+            last_ok = observed(mail.get(protocol, {}).get('last_ok'))
+            content += f'<p>{protocol.upper()} · {esc(status)} · проверка {when} · последний успех {last_ok}</p>'
+        counts = report.get('counts', {})
+        actions = report.get('actions', [])
+        current_actions = [action for action in actions if mail_ok and
+                           (until := health.timestamp(action.get('evidence_valid_until'))) and now <= until]
+        if len(current_actions) != len(actions):
+            content += '<p role="status">Предпросмотр устарел. Требуется новая сверка входящих, допуска и почты.</p>'
+        ready = {stage: sum(action['stage'] == stage for action in current_actions)
+                 for stage in report.get('ready', {})}
+        if mode == 'read-only':
+            counts = {key: counts[key] for key in ('primary_sent',) if key in counts}
+        for label, value in (('Подтверждённые первые Sent', counts.get('primary_sent')),
+                             ('Подтверждённые вторые Sent', counts.get('second_sent')),
+                             ('Подтверждённые третьи Sent', counts.get('third_sent')),
+                             ('Готово в предпросмотре · вторые', ready.get('legal_red_team')),
+                             ('Готово в предпросмотре · третьи', ready.get('final_offer')),
+                             ('Сверенные комплекты материалов', report.get('materials_ready'))):
+            content += f'<p>{label} · {esc(value if value is not None else "—")}</p>'
+        content += '<p>Sent подтверждает отправку по данным CRM. Доставка проверяется отдельно.</p>'
+        holds = report.get('holds', {})
+        if holds:
+            content += '<details><summary>HOLD · ' + str(sum(holds.values())) + '</summary><ul>'
+            content += ''.join(f'<li>{esc(reason)} · {count}</li>' for reason, count in holds.items())
+            content += '</ul></details>'
+        if current_actions:
+            content += '<details><summary>Предпросмотр действий и версии материалов</summary><ul>'
+            for action in current_actions:
+                materials = ', '.join(f"{item['role']} {item['version']}" +
+                                      (' (проверка просрочена)' if item.get('review_overdue') else '')
+                                      for item in action['attachments'])
+                slot = health.timestamp(action['slot_utc']).astimezone(ZoneInfo('Europe/Moscow'))
+                content += f"<li>{esc(action['stage'])} · {slot:%d.%m %H:%M} МСК · {esc(materials)}</li>"
+            content += '</ul></details>'
+        content += ('<p>Для включения записи требуются подтверждённая блокировка отправителя, '
+                    'сверка входящих и приёмка черновиков и вложений в тестовом EspoCRM.</p>')
+        if (self.command == 'GET' and getattr(self.server, 'autonomous_enabled', False)
+                and not recovery_form and self.refresh_seconds is None):
+            self.refresh_seconds = int(autonomous.INTERVAL.total_seconds())
+        self.html(content, http_status)
+
     def service(self):
         content = '<h1>Служебное</h1><p class="lead">Задания, диагностика и сохранённые технические материалы.</p>'
-        for url, title in (('/jobs', 'Журнал заданий и прогресс'), ('/settings', 'Настройки и диагностика'),
+        for url, title in (('/second-touch', 'Второе касание'), ('/autonomous', 'Автономный цикл'), ('/jobs', 'Журнал заданий и прогресс'), ('/settings', 'Настройки и диагностика'),
                            ('/reports', 'Все технические отчёты и PDF'), ('/organizations', 'Организации и контакты'),
                            ('/mentions', 'Упоминания в аудитах'), ('/analysis?analysis_errors=yes', 'Ошибки анализа')):
+            if getattr(self.server, 'crm_repeat_state', None):
+                if url == '/autonomous':
+                    continue
+                if url == '/second-touch':
+                    title = 'Повторные касания'
             content += '<p>' + link(url, title) + '</p>'
         self.html(content)
 
@@ -1698,6 +2952,8 @@ form.addEventListener('submit', () => {
             self.html(content + '<p role="alert">' + esc(exc) + '</p>', 400)
             return
         content += '<button type="button" id="mailing-schedule-open">График рассылки</button>'
+        content += (' <form action="/second-touch" style="display:inline">'
+                    '<button type="submit">Повторные касания</button></form>')
         content += '<dialog id="mailing-schedule" aria-labelledby="mailing-schedule-title" style="max-width:640px;width:calc(100% - 48px);max-height:85vh;overflow:auto;border:0;border-radius:12px;padding:24px">'
         content += '<h2 id="mailing-schedule-title">График новых КП</h2><form method="post" action="/mailing">'
         content += '<input type="hidden" name="csrf" value="' + esc(self.server.csrf_token) + '">'
@@ -1715,7 +2971,7 @@ form.addEventListener('submit', () => {
         content += '''<script nonce="''' + self.followup_nonce + '''">
 (() => {
   const dialog = document.getElementById('mailing-schedule');
-  document.getElementById('mailing-schedule-open').addEventListener('click', () => dialog.showModal());
+  document.getElementById('mailing-schedule-open').addEventListener('click', () => dialog.show());
   document.getElementById('mailing-schedule-close').addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => dialog.querySelector('form').reset());
 })();
@@ -1730,6 +2986,22 @@ form.addEventListener('submit', () => {
             self.respond_json(403, {'error': 'local_host_required'})
             return
         path = urlsplit(self.path).path
+        if attachment := re.fullmatch(r'/mailing/repeats/([0-9a-f]{64})/([0-2])\.pdf', path):
+            return self.crm_repeat_pdf(*attachment.groups())
+        if path == '/mailing/repeats':
+            return self.crm_repeat_page()
+        if match := re.fullmatch(r'/mailing/repeats/candidate/([A-Za-z0-9_-]{1,64})(?:/(original\.pdf|stress-test\.pdf|internal\.html))?', path):
+            return self.second_touch_technical(*match.groups(), crm_only=True)
+        if getattr(self.server, 'crm_repeat_state', None) and (
+            attachment := re.fullmatch(r'/second-touch/([0-9a-f]{64})/([0-2])\.pdf', path)
+        ):
+            return self.crm_repeat_pdf(*attachment.groups())
+        if getattr(self.server, 'local_crm_repeat', False):
+            if path in {'/', '/second-touch'}:
+                self.crm_repeat_page()
+            else:
+                self.respond_json(404, {'error': 'not_found'})
+            return
         if getattr(self.server, 'maintenance', False):
             if path == '/followup':
                 self.html('<h1>Контроль КП</h1><p>Раздел требует обращения к CRM.</p>', 503)
@@ -1739,7 +3011,27 @@ form.addEventListener('submit', () => {
                                         'mode': 'maintenance', 'analysis_enabled': False,
                                         'mailing_enabled': False})
                 return
-        if path == '/industry-reviews':
+        if path == '/operation-results':
+            self.operation_results()
+        elif re.fullmatch(r'/jobs/[0-9a-f]{32}', path) and (jobs := getattr(self.server, 'jobs', None)) and (
+                row := jobs.get(path.rsplit('/', 1)[-1])) and row['kind'] == 'crm-batch':
+            self.crm_batch_page(row['id'])
+        elif getattr(self.server, 'crm_repeat_state', None) and path.startswith(('/autonomous', '/second-touch')):
+            if path == '/second-touch':
+                self.crm_repeat_page()
+            else:
+                self.html('<h1>Страница недоступна</h1>', 404)
+        elif path == '/second-touch':
+            self.second_touch_page()
+        elif match := re.fullmatch(r'/second-touch/candidate/([A-Za-z0-9_-]{1,64})/technical(?:/(original\.pdf|stress-test\.pdf|internal\.html))?', path):
+            self.second_touch_technical(*match.groups())
+        elif match := re.fullmatch(r'/second-touch/candidate/([A-Za-z0-9_-]{1,64})(?:/(original\.pdf|stress-test\.pdf|internal\.html|checklist\.html))?', path):
+            self.second_touch_candidate(*match.groups())
+        elif match := re.fullmatch(r'/second-touch/([0-9a-f]{64})(?:/([01])\.pdf)?', path):
+            self.second_touch_page(*match.groups())
+        elif path == '/autonomous':
+            self.autonomous_page()
+        elif path == '/industry-reviews':
             self.html(self.industry_reviews())
         elif match := re.fullmatch(r'/industry-reviews/([A-Z]+)/([0-9]{1,18})\.pdf', path):
             try:
@@ -1751,7 +3043,8 @@ form.addEventListener('submit', () => {
         elif path == '/followup':
             self.followup_page()
         elif path == '/mailing/summary.json':
-            self.respond_json(200, self.server.mailing.summary())
+            mailing = self.server.mailing
+            self.respond_json(200, dict(mailing.summary(), mail_health=mailing.health_html()))
         elif path == '/mailing':
             self.mailing_page()
         elif path == '/service':
@@ -1779,14 +3072,54 @@ def main():
     parser.add_argument('--parser-dir', type=Path, default=DEFAULT_PARSER_DIR)
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--maintenance', action='store_true',
-                        help='serve saved data without writes or CRM requests')
+                        help='disable operational writes and CRM workers unless read-only preview is enabled')
+    parser.add_argument('--autonomous-preview', action='store_true',
+                        help='periodic read-only CRM reconciliation')
+    parser.add_argument('--autonomous-evidence', type=Path,
+                        help='reviewed P0.7 bundle for periodic dry-run')
+    parser.add_argument('--crm-repeat-preview', type=Path, metavar='STATE_DIR',
+                        help='show the isolated CRM repeat-touch snapshot in maintenance mode')
+    parser.add_argument('--crm-repeat-simulation', action='store_true',
+                        help='run the GET-only repeat scheduler every five minutes')
+    parser.add_argument('--confirm-second-touch-draft-contract', action='store_true',
+                        help='enable manual Draft creation after accepting the staging contract')
+    parser.add_argument('--test-crm-repeat', action='store_true',
+                        help='prepare a read-only repeat-touch preview from the working CRM on port 8081')
     args = parser.parse_args()
+    if args.crm_repeat_simulation and (args.autonomous_preview or args.crm_repeat_preview or args.test_crm_repeat):
+        parser.error('--crm-repeat-simulation requires its own preview mode')
+    if args.test_crm_repeat:
+        if args.autonomous_preview or args.autonomous_evidence or args.crm_repeat_preview:
+            parser.error('--test-crm-repeat uses its own isolated snapshot')
+        from tempfile import TemporaryDirectory
+
+        from control_second_touch import Blocked, Hold, prepare_local_crm_preview
+
+        with ThreadingHTTPServer(('127.0.0.1', 8081), MVPHandler) as server, \
+                TemporaryDirectory(prefix='lexradar-crm-repeat-') as directory:
+            server.local_crm_repeat = True
+            server.crm_repeat_state = Path(directory)
+            try:
+                prepare_local_crm_preview(server.crm_repeat_state)
+            except (Blocked, Hold, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+                detail = str(exc) if isinstance(exc, (Blocked, Hold)) else type(exc).__name__
+                print('HOLD · ' + detail, flush=True)
+            print('Приёмка повторных касаний: http://127.0.0.1:8081/second-touch', flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        return
+    if args.crm_repeat_preview and (not args.maintenance or args.autonomous_preview):
+        parser.error('--crm-repeat-preview requires --maintenance without --autonomous-preview')
+    if args.autonomous_evidence and not args.autonomous_preview:
+        parser.error('--autonomous-evidence requires --autonomous-preview')
     if not 1 <= args.port <= 65535:
         parser.error('port must be between 1 and 65535')
     with ThreadingHTTPServer(('127.0.0.1', args.port), MVPHandler) as server:
         server.results_dir = args.results_dir.absolute()
         server.parser_dir = args.parser_dir.absolute()
-        server.state_dir = Path(__file__).resolve().parent / '.control-center-state'
+        server.state_dir = (args.crm_repeat_preview or Path(__file__).resolve().parent / '.control-center-state').resolve()
         server.csrf_token = secrets.token_urlsafe(32)
         server.catalog = Catalog(server.results_dir, server.parser_dir)
         server.workflow_lock = threading.Lock()
@@ -1795,6 +3128,14 @@ def main():
         server.workflow_refreshing = False
         server.workflow_refresh_error = None
         server.maintenance = args.maintenance
+        server.second_touch_draft_confirmed = args.confirm_second_touch_draft_contract
+        server.crm_repeat_state = server.state_dir if args.crm_repeat_simulation else args.crm_repeat_preview
+        from control_inbound import CONFIG, SNAPSHOT
+        from control_mail_health import read as read_snapshot
+
+        server.autonomous_enabled = not args.crm_repeat_simulation and not args.maintenance and (
+            args.autonomous_preview or (server.state_dir / CONFIG).is_file()
+            or bool(read_snapshot(server.state_dir / SNAPSHOT).get("initial")))
         if not args.maintenance or (server.state_dir / 'jobs.sqlite3').exists():
             server.jobs = MVPJobs(server.state_dir, server.parser_dir, server.results_dir,
                                   read_only=args.maintenance)
@@ -1807,10 +3148,46 @@ def main():
         warmer.command = 'GET'
         warmer.workflow()
         if not args.maintenance:
+            def refresh_snapshot():
+                while not server.followup.stop.wait(60):
+                    with server.workflow_lock:
+                        if server.workflow_refreshing:
+                            continue
+                        server.workflow_refreshing = True
+                        generation = getattr(server, 'workflow_generation', 0)
+                    warmer._refresh_workflow(generation)
+
+            threading.Thread(target=refresh_snapshot, name='workflow-snapshot', daemon=True).start()
             server.mailing.start(resume_transfers=warmer.resume_crm_transfers)
             server.followup.start()
         else:
             print('Режим технического обслуживания', flush=True)
+        if not args.maintenance and (server.autonomous_enabled or (server.state_dir / CONFIG).is_file()
+                                     or (server.state_dir / SNAPSHOT).is_file()):
+            from control_autonomous import InboundRecheck, start
+            server.inbound_recheck = InboundRecheck(server.state_dir)
+            if server.autonomous_enabled:
+                start(server.state_dir, args.autonomous_evidence, server.followup.stop,
+                      recheck=server.inbound_recheck, preview=args.autonomous_preview)
+        if not args.maintenance or args.crm_repeat_simulation:
+            from control_second_touch import (
+                Blocked, Hold, JOURNALS, OPERATOR_EVIDENCE, RepeatPreviewAPI, SCHEDULE_INTERVAL,
+                https_crm_url, schedule_cycle,
+            )
+
+            def refresh_repeats():
+                while not server.followup.stop.is_set():
+                    started = time.monotonic()
+                    try:
+                        origin = os.environ.get('LEXRADAR_SCHEDULED_REPEAT_CRM_ORIGIN')
+                        schedule_cycle(RepeatPreviewAPI(https_crm_url(origin) if origin else None),
+                                       server.state_dir, server.state_dir / OPERATOR_EVIDENCE, JOURNALS,
+                                       periodic=True, execute_simulation=True)
+                    except (Blocked, Hold, OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+                        print('Сверка повторов недоступна · ' + type(exc).__name__, file=sys.stderr, flush=True)
+                    server.followup.stop.wait(SCHEDULE_INTERVAL - (time.monotonic() - started) % SCHEDULE_INTERVAL)
+
+            threading.Thread(target=refresh_repeats, name='crm-repeat-simulation', daemon=True).start()
         print(f'LexRadar Control Center: http://127.0.0.1:{args.port}', flush=True)
         try:
             server.serve_forever()
