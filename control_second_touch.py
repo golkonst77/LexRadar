@@ -1232,13 +1232,16 @@ def render_reviewed_pdf(html, output):
                 html_sha256=digest(html.encode()), artifact_sha256=digest(output.read_bytes()))
 
 
-def render_prepared(state, email_id, batch):
-    preview = read(state / ADMISSION_REPORT)
-    matches = [row for row in preview.get("rows", ()) if row.get("email_id") == email_id and "materials" in row]
-    if len(matches) != 1 or not ID.fullmatch(email_id):
-        raise Blocked("individual_package_missing_or_incomplete")
-    row = matches[0]
-    root = Path(preview["root"])
+def render_prepared(state, email_id, batch, *, row=None):
+    if row is None:
+        preview = read(state / ADMISSION_REPORT)
+        matches = [row for row in preview.get("rows", ()) if row.get("email_id") == email_id and "materials" in row]
+        if len(matches) != 1 or not ID.fullmatch(email_id):
+            raise Blocked("individual_package_missing_or_incomplete")
+        row = matches[0]
+        root = Path(preview["root"])
+    else:
+        root = state
     materials = row["materials"]
     html = reviewed_stress_html(root, materials, material_approvals(batch, state), datetime.now(UTC))
     reviews = materials.get("legal_validation", {}).get("reviews", [])
@@ -1775,14 +1778,9 @@ def approve_package(state, email_id, stage, *, materials_only=False, crm_only=Fa
         if not reviewer or expires < now or input("Approved the exact displayed material and version? [yes]: ").strip() != "yes":
             raise Blocked("material_approval_unconfirmed")
         binding = review_binding(row["key"], row["materials"]) if role.endswith("_pdf") else None
-        record = dict(role=role, version=material["version"], sha256=material["sha256"], binding=binding,
-                      reviewer=reviewer, approved_at=now.isoformat(), valid_until=expires.isoformat())
         with (state / "second-touch.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            path = state / MATERIAL_APPROVALS
-            saved = read(path)
-            saved[digest(json.dumps([role, record["version"], record["sha256"], binding]).encode())] = record
-            save(path, saved)
+            store_material_approval(state, role, material, binding, reviewer, now, expires)
         return
     operator = getuser()
     source = input("Reference to operator review: ").strip()
@@ -1797,7 +1795,16 @@ def approve_package(state, email_id, stage, *, materials_only=False, crm_only=Fa
         store_individual_approval(state, row, operator, source)
 
 
-def store_individual_approval(state, row, operator, source):
+def store_material_approval(state, role, material, binding, reviewer, now, expires):
+    record = dict(role=role, version=material["version"], sha256=material["sha256"], binding=binding,
+                  reviewer=reviewer, approved_at=now.isoformat(), valid_until=expires.isoformat())
+    path = state / MATERIAL_APPROVALS
+    saved = load_reconciliation_bundle(path, optional=True)
+    saved[digest(json.dumps([role, record["version"], record["sha256"], binding]).encode())] = record
+    save(path, saved)
+
+
+def store_individual_approval(state, row, operator, source, *, permission=None, recipient_source=None):
     """Persist the exact approval while holding the preview lock."""
     from control_sales_dry_run import MAX_AGE
 
@@ -1807,71 +1814,135 @@ def store_individual_approval(state, row, operator, source):
                   basis=INDIVIDUAL, position=OWNER_POSITION, original_email_id=row["email_id"], operator=operator,
                   evidence_source=source, individual_content=True, recipient_matches=True,
                   linked_to_original_proposal=True)
+    if permission and recipient_source:
+        record.update(permission_evidence=permission, recipient_evidence=recipient_source)
     path = state / OPERATOR_APPROVALS
-    saved = read(path)
+    saved = load_reconciliation_bundle(path, optional=True)
     saved.setdefault(row["email_id"], {})[row["stage"]] = record
     save(path, saved)
 
 
-def ui_approval_package(state, email_id):
-    from control_inbound import SNAPSHOT
+def ui_admission_snapshot(state):
+    from control_mail_health import timestamp
+
+    crm_only = (state / CRM_REPORT).is_file()
+    report, admission = saved_admission(state, crm_only=crm_only)
+    return report, admission, timestamp(report.get("checked_at")), crm_only
+
+
+def ui_admission_package(state, email_id):
+    report, admission, _, crm_only = ui_admission_snapshot(state)
+    candidates = [row for row in report.get("rows", ()) if row.get("email_id") == email_id]
+    packages = [row for row in admission.get("rows", ()) if row.get("email_id") == email_id]
+    if (len(candidates) != 1 or (crm_only and candidates[0].get("last_sent") != 1)
+            or len(packages) > 1):
+        raise Blocked("individual_package_missing_or_incomplete")
+    candidate, package = candidates[0], packages[0] if packages else {}
+    if (candidate.get("account_id") != package.get("account_id")
+            or candidate.get("recipient") != package.get("recipient")
+            or package.get("stage") != Queue.LEGAL_RED_TEAM):
+        package = {}
+    return report, candidate, package, crm_only
+
+
+def ui_pdf_manifest(state, row, approvals, now):
+    from types import SimpleNamespace
+    from src.lexradar.contact_materials import attachment_manifest
+
+    materials = row["materials"]
+    diagnostic = read(state / DOSSIER_REPORT).get("rows", {}).get(row["email_id"], {})
+    internal = (diagnostic.get("bundle") or {}).get("pdf") or {}
+    if (materials.get("legal_validation", {}).get("client_release_allowed") is False
+            or (internal and diagnostic.get("original") == materials.get("sent_proposal")
+                and internal.get("sha256") == (materials.get("stress_test_pdf") or {}).get("sha256"))):
+        raise Blocked("legal_review_or_render_hold")
+    sent = datetime.fromisoformat(row["materials"]["variables"]["proposal_sent_date"]).date()
+    age = (now.astimezone(MOSCOW).date() - sent).days
+    if age < 5:
+        raise Blocked("before_five_calendar_days")
+    evidence = SimpleNamespace(organization_id=row["account_id"], selected_email_id=row["email_id"],
+                               recipient_id=row["recipient_id"])
+    manifest = attachment_manifest(
+        {**row, "individual_admission": True}, evidence, Queue.LEGAL_RED_TEAM, age >= 15, state,
+        approvals, now, row["key"], autonomous=True,
+    )
+    if {item["role"]: item["sha256"] for item in manifest} != row["attachments_sha256"]:
+        raise Blocked("second_touch_attachments_outdated")
+
+
+def ui_contact_review(state, report, candidate, crm_only, now):
     from control_mail_health import timestamp
     from control_sales_dry_run import MAX_AGE
 
-    preview = read(state / REPORT)
-    admission = read(state / ADMISSION_REPORT)
-    inbound = read(state / SNAPSHOT)
-    now = datetime.now(UTC)
-    checked = timestamp(preview.get("checked_at"))
+    inbound = report.get("inbound_reconciliation", {})
     inbound_at = timestamp(inbound.get("last_success"))
-    if (not preview.get("live_inbound") or preview.get("refresh_failed")
-            or preview.get("primary_scope_verified") is not True
-            or preview.get("checked_at") != admission.get("checked_at")
-            or preview.get("root") != admission.get("root") or admission.get("root") != str(state)
-            or preview.get("target") != admission.get("target")
-            or not checked or not now - MAX_AGE <= checked <= now
-            or not inbound_at or not now - MAX_AGE <= inbound_at <= now
-            or inbound.get("status") != "OK"
-            or inbound.get("last_success") != preview.get("inbound_reconciliation", {}).get("last_success")):
-        raise Blocked("current_individual_preview_required")
-    candidates = [row for row in preview.get("rows", ()) if row.get("email_id") == email_id]
-    packages = [row for row in admission.get("rows", ()) if row.get("email_id") == email_id]
-    if len(candidates) != 1 or len(packages) != 1:
-        raise Blocked("individual_package_missing_or_incomplete")
-    candidate, package = candidates[0], packages[0]
-    if (candidate.get("reason") != "individual_stage_review_unconfirmed"
-            or candidate.get("recipient") != package.get("recipient")
-            or candidate.get("account_id") != package.get("account_id")
-            or package.get("stage") != Queue.LEGAL_RED_TEAM or package.get("missing_attachments") != []
-            or package.get("dossier_status") != "matched"
-            or package.get("materials", {}).get("legal_validation", {}).get("status") != "REVIEWED"):
-        raise Blocked("individual_package_missing_or_incomplete")
-    return package
+    if not crm_only:
+        from control_inbound import SNAPSHOT
+        current = read(state / SNAPSHOT)
+        if current.get("status") != "OK" or current.get("last_success") != inbound.get("last_success"):
+            raise Blocked("inbound_coverage_stale_or_unconfirmed")
+    if (inbound.get("status") != "OK" or not inbound_at or not now - MAX_AGE <= inbound_at <= now):
+        raise Blocked("inbound_coverage_stale_or_unconfirmed")
+    if report.get("primary_scope_verified") is not True:
+        raise Blocked("primary_scope_unverified")
+    if candidate.get("business_state") == "STOP" or (crm_only and candidate.get("crm_status") != "Sent"):
+        raise Blocked(candidate["reason"])
+    if candidate.get("status") != "READY" and candidate.get("reason") not in {
+        "individual_stage_review_unconfirmed", "operator_stop_facts_stale",
+        "lawful_contact_unconfirmed", "stage_permission_unconfirmed",
+        "approval_missing_stress_test_pdf", "approval_invalid_stress_test_pdf",
+    }:
+        raise Blocked(candidate["reason"])
 
 
-def approve_from_ui(state, email_id, content_hash, operator, source):
+def approve_from_ui(state, email_id, content_hash, operator, source, *, action,
+                    permission=None, recipient_source=None, expires=None):
     import fcntl
-    from types import SimpleNamespace
 
-    from src.lexradar.contact_materials import attachment_manifest
+    from control_mail_health import timestamp
+    from control_sales_dry_run import MAX_AGE
+    from src.lexradar.contact_materials import approved_artifact
 
     with (state / "second-touch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        row = ui_approval_package(state, email_id)
-        if row["content_sha256"] != content_hash or not operator or not source:
-            raise Blocked("individual_package_changed")
+        report, candidate, row, crm_only = ui_admission_package(state, email_id)
         now = datetime.now(UTC)
-        sent = datetime.fromisoformat(row["materials"]["variables"]["proposal_sent_date"]).replace(tzinfo=MOSCOW)
-        attach = calendar_age(sent, now) >= 15
-        evidence = SimpleNamespace(organization_id=row["account_id"], selected_email_id=email_id,
-                                   recipient_id=row["recipient_id"])
-        manifest = attachment_manifest(
-            {**row, "individual_admission": True}, evidence, Queue.LEGAL_RED_TEAM, attach, state,
-            material_approvals(read(state / OPERATOR_EVIDENCE), state), now, row["key"], autonomous=True,
-        )
-        if {item["role"]: item["sha256"] for item in manifest} != row["attachments_sha256"]:
-            raise Blocked("individual_attachment_review_unconfirmed")
-        store_individual_approval(state, row, operator, source)
+        checked = timestamp(report.get("checked_at"))
+        if (not checked or not now - MAX_AGE <= checked <= now or report.get("refresh_failed")):
+            raise Blocked("current_individual_preview_required")
+        if (row.get("content_sha256") != content_hash or row.get("dossier_status") != "matched"
+                or candidate.get("age_days", 0) < 5):
+            raise Blocked("individual_package_changed")
+        batch = load_reconciliation_bundle(state / OPERATOR_EVIDENCE, optional=True)
+        materials = row["materials"]
+        approvals = material_approvals(batch, state)
+        if action == "render":
+            return render_prepared(state, email_id, batch, row=row)
+        if action == "legal":
+            pdf = materials.get("stress_test_pdf", {})
+            binding = review_binding(row["key"], materials)
+            if not operator or not expires or expires <= now or not pdf.get("version"):
+                raise Blocked("material_approval_unconfirmed")
+            if materials["legal_validation"].get("client_release_allowed") is False:
+                raise Blocked("legal_review_or_render_hold")
+            # Validate the existing admission contract before persisting the proposed approval.
+            proposed = dict(role="stress_test_pdf", version=pdf["version"], sha256=pdf["sha256"],
+                            binding=binding, reviewer=operator, approved_at=now.isoformat(),
+                            valid_until=expires.isoformat())
+            other = [item for item in approvals if (item.get("role"), item.get("version"),
+                     item.get("sha256"), item.get("binding")) != ("stress_test_pdf", pdf["version"],
+                     pdf["sha256"], binding)]
+            ui_pdf_manifest(state, row, [*other, proposed], now)
+            if any(item not in other for item in batch.get("approvals", [])):
+                approved_artifact(state, pdf, approvals, "stress_test_pdf", "pdf", now, binding)
+                return
+            return store_material_approval(state, "stress_test_pdf", pdf, binding, operator, now, expires)
+        if action != "contact" or not all((operator, source, permission, recipient_source)):
+            raise Blocked("contact_review_blocked")
+        ui_contact_review(state, report, candidate, crm_only, now)
+        ui_pdf_manifest(state, row, approvals, now)
+        store_individual_approval(state, row, operator, source,
+                                  permission=permission, recipient_source=recipient_source)
 
 
 def https_crm_url(origin):
