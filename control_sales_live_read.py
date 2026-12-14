@@ -496,6 +496,10 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                     prepared[futures[future]] = future.result()
                 if progress:
                     progress(len(prepared), len(eligible))
+    if crm_only:
+        from control_second_touch import RENDERED, automatic_second_touch, second_touch_technical_status
+
+        rendered = mail_health.read(state / RENDERED)
     contacts = set()
     for sent, eid, email in sent_rows:
         if guard and eid != guard["original_email_id"]:
@@ -512,6 +516,8 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
         tasks = tasks_by_account.get(aid, {})
         evidence = None
         review_error = None
+        automatic_review = False
+        technical_status = {}
         row = reviews.get(eid)
         history = []
         if crm_only:
@@ -538,6 +544,7 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                                                 address, guard, dossier_index=dossier_index,
                                                 internal_diagnostics=internal_diagnostics, crm_only=crm_only)
                 technical.append(package)
+                automatic_review = crm_only and automatic_second_touch(package)
                 approvals = mail_health.read(state / OPERATOR_APPROVALS).get(eid, {})
             except (Blocked, Hold, OSError, ValueError, TypeError, KeyError) as exc:
                 review_error = str(exc) if isinstance(exc, Blocked) else "crm_or_material_details_unverified"
@@ -550,23 +557,28 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                 elif package["missing_attachments"]:
                     internal = package.get("internal_review") or {}
                     if "stress_test_pdf" in package["missing_attachments"] and dossier_index is not None:
-                        if not internal:
-                            review_error = "stress_test_not_generated"
-                        elif "html_pdf_render_failed" in internal["blockers"]:
-                            review_error = "stress_test_render_failed"
-                        else:
-                            review_error = "stress_test_internal_review_pending"
+                        review_error = ("stress_test_render_failed" if
+                                        "html_pdf_render_failed" in internal.get("blockers", ())
+                                        else "stress_test_not_generated")
                     else:
                         review_error = ("saved_dossier_missing" if not package["materials"].get("dossier")
                                         else "missing_attachments: " + ", ".join(package["missing_attachments"]))
-                elif package["stage"] not in approvals:
-                    review_error = "individual_stage_review_unconfirmed"
-                else:
-                    try:
+                try:
+                    if automatic_review and review_error:
+                        technical_status = dict(technical_ready=False, technical_reason=review_error)
+                    elif automatic_review:
+                        attachment_date = guard["slot"] if guard and guard["phase"] == "slot" else now
+                        technical_status = second_touch_technical_status(
+                            state, package, sent, batch["approvals"], rendered.get(eid, {}), now,
+                            attachment_date=attachment_date)
+                        review_error = technical_status.get("technical_reason")
+                    elif not review_error and package["stage"] not in approvals:
+                        review_error = "individual_stage_review_unconfirmed"
+                    if not review_error:
                         row = prepared_row(package, row, approvals, email, emails, tasks, result_fields,
                                            now, state, guard, history=history if crm_only else None)
-                    except (Blocked, KeyError, TypeError, ValueError) as exc:
-                        review_error = str(exc) if isinstance(exc, Blocked) else "review_snapshot_invalid"
+                except (Blocked, OSError, KeyError, TypeError, ValueError) as exc:
+                    review_error = str(exc) if isinstance(exc, Blocked) else "review_snapshot_invalid"
         if row and eid not in duplicate_reviews and now - started <= MAX_AGE:
             try:
                 evidence = reviewed_row(row, email, sent, emails, tasks, accounts, now, live_inbound=autonomous)
@@ -703,6 +715,10 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                 reason = inbound_reason
             elif crm_only and history and history[-1][0]["status"] != "Sent" and not guard:
                 reason = "repeat_email_exists"
+            elif automatic_review and not inbound_checked:
+                reason = inbound_summary.get("reason") or "inbound_coverage_stale_or_unconfirmed"
+            elif automatic_review and (warnings or counts["primary_unverified"]):
+                reason = "primary_scope_unverified"
             elif live_review and review_error:
                 reason = review_error
             elif not evidence or not organization or not ADDRESS.fullmatch(address):
@@ -714,7 +730,7 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
             elif not inbound_checked:
                 reason = (inbound_summary["reason"] if crm_only and inbound_summary["status"] != "OK"
                           else "inbound_coverage_stale_or_unconfirmed")
-            elif live_review and not isinstance(row.get("individual_admission"), dict):
+            elif live_review and not automatic_review and not isinstance(row.get("individual_admission"), dict):
                 reason = "individual_stage_review_unconfirmed"
             elif mail_health.status(mail or {}, "imap", now) != "OK":
                 reason = "imap_not_fresh_ok"
@@ -783,7 +799,7 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                             Mailing(state).check_refusal(account, {"account_id": aid, "email": address})
                         except ValueError:
                             raise Blocked("account_opt_out_or_invalid_address") from None
-                        if decision.get("admission_basis") or decision["stage"] == Queue.FINAL_OFFER:
+                        if automatic_review or decision.get("admission_basis") or decision["stage"] == Queue.FINAL_OFFER:
                             from src.lexradar.legal_red_team import host
 
                             variables = row["materials"]["variables"]
@@ -879,6 +895,7 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                     operator_actions.append(dict(account_id=aid, email_id=eid, reason=decision["reason"],
                                                  disposition=action))
             if crm_only:
+                decision.update(technical_status)
                 decision["organization"] = organization.get("name")
                 decision["last_sent"] = 1 + sum(record["status"] == "Sent" for record, _ in history)
                 decision["business_state"] = ("STOP" if decision.get("disposition") or reason in {

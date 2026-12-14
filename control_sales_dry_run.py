@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from control_followup import sent_time
 from control_mailing import next_slot, validate_settings
-from src.lexradar.contact_admission import Queue, assess_contact_eligibility, calendar_age
+from src.lexradar.contact_admission import INDIVIDUAL, Queue, assess_contact_eligibility, calendar_age, individual_review
 from src.lexradar.contact_crm_adapter import Evidence, FakeCRM, OriginalEmail, draft_export, facts
 from src.lexradar.contact_materials import (
     artifact, attachment_manifest, coupon_expiry, render_template, review_binding,
@@ -27,9 +27,9 @@ from src.lexradar.contact_reservation import Blocked, ReservationStore
 
 MAX_AGE = timedelta(minutes=5)
 EXCLUDE = {"replied", "refused", "consent_withdrawn", "prohibited", "negotiating",
-           "contracted", "undeliverable", "invalid_address", "legacy_followup_active",
+           "contracted", "undeliverable", "invalid_address", "dsn_permanent", "legacy_followup_active",
            "local_followup_blocked"}
-STOP = EXCLUDE | {"dsn_temporary", "dsn_policy", "dsn_unknown",
+STOP = EXCLUDE | {"dsn_temporary", "dsn_permanent", "dsn_policy",
                   "lawful_contact_unconfirmed", "hold",
                   "new_address_requires_separate_verification"}
 SAFE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
@@ -78,7 +78,7 @@ def stage_email(evidence, queue):
 
 
 def actual_send(email, previous, now):
-    if (email.status != "Sent" or email.date_sent is None
+    if (email.status != "Sent" or email.send_at is not None or email.date_sent is None
             or not previous < email.date_sent <= now):
         raise Blocked("stage_actual_send_unconfirmed")
     return email.date_sent
@@ -88,7 +88,15 @@ def key_for(org, proposal, queue):
     return hashlib.sha256(json.dumps([org, proposal, queue], separators=(",", ":")).encode()).hexdigest()
 
 
-def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journal=False, crm=None):
+def contact_permission_reason(evidence, queue=None):
+    if evidence.lawful_contact is not True or not (evidence.permission_evidence or "").strip():
+        return "lawful_contact_unconfirmed"
+    if queue is not None and queue.value not in evidence.permission_stages:
+        return "stage_permission_unconfirmed"
+    return None
+
+
+def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journal=False, crm=None, autonomous=False, draft_only=False, guard=None, repeat_preview=False, industry_state=None):
     result = {"status": "HOLD", "reason": "invalid_snapshot", "timing_due": None,
               "contact_eligible": None, "materials_ready": None}
     pending = []
@@ -118,7 +126,8 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
         original = stage_email(evidence, Queue.PROPOSAL)
         if not original or original.id != evidence.selected_email_id:
             raise Blocked("unconfirmed_original_sent_email")
-        if original.status != "Sent" or original.date_sent is None or original.date_sent > now:
+        if (original.status != "Sent" or original.date_sent is None
+                or original.send_at is not None or original.date_sent > now):
             raise Blocked("unconfirmed_original_sent_email")
         queue, anchor = Queue.LEGAL_RED_TEAM, original.date_sent
         if second and second.status == "Sent":
@@ -154,13 +163,50 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
                     **draft_export(crm, store, touch, result["key"], evidence,
                                    slot=sent_time(saved["planned_at"]), stop=saved["reason"], now=now)}
         result.update(timing_due=calendar_age(anchor, now) >= 5, contact_eligible=False)
+        individual = row.get("individual_admission")
+        stage_review = None
+        if autonomous and individual is not None:
+            content_hash = hashlib.sha256(json.dumps(
+                row["materials"], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            ).encode()).hexdigest()
+            stage_review = individual.get(queue.value) if isinstance(individual, dict) else None
+            if not individual_review(stage_review, queue, evidence.organization_id,
+                                     original.id, evidence.recipient_email, content_hash):
+                raise Blocked("individual_stage_review_unconfirmed")
+            if evidence.lawful_contact is False:
+                raise Blocked("lawful_contact_unconfirmed")
+            if queue == Queue.LEGAL_RED_TEAM:
+                permission = stage_review.get("permission_evidence")
+                recipient_source = stage_review.get("recipient_evidence")
+                reviewed_at = stage_review.get("checked_at")
+                valid_until = stage_review.get("valid_until")
+                if (all(isinstance(value, str) and value.strip()
+                        for value in (permission, recipient_source, reviewed_at, valid_until))
+                        and fresh(sent_time(reviewed_at), sent_time(valid_until), now)):
+                    evidence = evidence.model_copy(update={
+                        "lawful_contact": True, "permission_evidence": permission,
+                        "permission_stages": [queue.value],
+                    })
+            else:
+                evidence = evidence.model_copy(update={
+                    "lawful_contact": True, "permission_evidence": stage_review["evidence_source"],
+                    "permission_stages": [queue.value],
+                })
+            result["admission_basis"] = INDIVIDUAL
         normalized = facts(SimpleNamespace(read=lambda: evidence), now=now, paused=False)
         if any(getattr(evidence, field) is None for field in (
                 "replied", "refused", "consent_withdrawn", "negotiating", "contracted",
                 "undeliverable", "prohibited", "hold", "local_followup_blocked")):
             raise Blocked("unknown_stop_facts")
-        if evidence.lawful_contact is not True or not (evidence.permission_evidence or "").strip():
-            raise Blocked("lawful_contact_unconfirmed")
+        if reason := contact_permission_reason(evidence):
+            raise Blocked(reason)
+
+        if autonomous and (
+                not evidence.inbound_coverage_verified or evidence.inbound_checked_at is None
+                or not fresh(evidence.inbound_checked_at, evidence.valid_until, now)):
+            raise Blocked("inbound_coverage_stale_or_unconfirmed")
+        if autonomous and (reason := contact_permission_reason(evidence, queue)):
+            raise Blocked(reason)
 
         snapshot = normalized.snapshot.model_copy(update={
             "second_sent_at": anchor if queue == Queue.FINAL_OFFER else None,
@@ -169,10 +215,19 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
                                                  paused=False, simulate_final_offer=True)
         if not preliminary.allowed:
             raise Blocked(preliminary.reason)
-        if crm is not None and existing:
-            raise Blocked("existing_draft_requires_reconciliation")
-        if existing and existing.send_at is not None:
-            raise Blocked("existing_schedule_requires_reconciliation")
+        if draft_only and not repeat_preview and queue != Queue.LEGAL_RED_TEAM:
+            raise Blocked("second_touch_already_sent")
+        if guard:
+            if (not existing or existing.id != guard["draft_id"] or existing.status != "Draft"
+                    or existing.send_at != (guard["slot"] if guard["phase"] == "claim" else None)):
+                raise Blocked("guard_draft_state_changed")
+        else:
+            if draft_only and existing:
+                raise Blocked("repeat_email_exists" if repeat_preview else "second_touch_draft_exists")
+            if crm is not None and existing:
+                raise Blocked("existing_draft_requires_reconciliation")
+            if existing and existing.send_at is not None:
+                raise Blocked("existing_schedule_requires_reconciliation")
         result["contact_eligible"] = True
         if not result["timing_due"]:
             if journal:
@@ -181,21 +236,41 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
         result["candidate"] = True
         if journal and crm is None and store.touch_status(touch) == "PLAN":
             raise Blocked("contact_occupied_RESERVED")
-        slot = sent_time(next_slot(now, used, settings)) if settings is not None and used is not None else None
+        slot = guard["slot"] if guard else None
+        if not (guard or draft_only) and settings is not None and used is not None:
+            slot = sent_time(next_slot(now, used, settings))
         if slot is not None and saved and saved["status"] == "PLAN":
             slot = sent_time(saved["planned_at"])
-        attach = queue == Queue.LEGAL_RED_TEAM and calendar_age(anchor, slot or now) >= 15
+        attachment_date = now if repeat_preview and guard and guard["phase"] == "claim" else slot or now
+        attach = queue == Queue.LEGAL_RED_TEAM and calendar_age(anchor, attachment_date) >= 15
         result.update(attach_original=attach, materials_ready=False)
         manifest = attachment_manifest(row, evidence, queue, attach, root,
-                                       batch.get("approvals", []), now, result["key"], synthetic=synthetic)
+                                       batch.get("approvals", []), now, result["key"], synthetic=synthetic,
+                                       autonomous=autonomous, industry_state=industry_state,
+                                       dynamic_coupon=repeat_preview)
+        if stage_review and stage_review.get("attachments_sha256") != {
+                item["role"]: item["sha256"] for item in manifest}:
+            raise Blocked("individual_attachment_review_unconfirmed")
         result["materials_ready"] = True
         if journal:
             observation["documents"] = [
                 {**item, "path": str(root / row["materials"][item["role"]]["path"])}
                 for item in manifest
             ]
+        if draft_only or guard:
+            return {**result, "status": "READY", "reason": "guard_preview" if guard else "draft_preview",
+                    "attachments": manifest,
+                    "evidence_valid_until": min(evidence.checked_at + MAX_AGE,
+                                                evidence.inbound_checked_at + MAX_AGE,
+                                                evidence.valid_until).isoformat()}
         if slot is None:
             raise Blocked("queue_snapshot_unconfirmed")
+        if autonomous:
+            result["evidence_valid_until"] = min(
+                evidence.checked_at + MAX_AGE, evidence.inbound_checked_at + MAX_AGE,
+                evidence.valid_until, sent_time(batch["queue"]["checked_at"]) + MAX_AGE,
+                sent_time(batch["queue"]["valid_until"]),
+            ).isoformat()
         # The persisted P0 decision uses the observation date. The plan uses the
         # slot date and must be reevaluated if the worker runs on a different day.
         ready = replace(normalized, snapshot=snapshot.model_copy(update={"materials_validated": True}))
@@ -203,8 +278,21 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
         reservation_id = None
         if crm is not None:
             documents = observation["documents"]
-            if saved and saved["status"] == "PLAN" and json.loads(saved["documents"]) != documents:
-                raise Blocked("journal_documents_changed")
+            pinned = {"attachments": documents, "binding": review_binding(result["key"], row["materials"])}
+            if saved and saved["status"] == "PLAN":
+                saved_documents = json.loads(saved["documents"])
+                if isinstance(saved_documents, dict):
+                    if pinned != saved_documents:
+                        raise Blocked("journal_documents_changed")
+                    saved_documents = saved_documents["attachments"]
+                # Older simulator journals stored the same immutable bytes without a version field.
+                expected_documents = [
+                    item if "version" in previous else {k: v for k, v in item.items() if k != "version"}
+                    for item, previous in zip(documents, saved_documents)
+                ]
+                if len(documents) != len(saved_documents) or expected_documents != saved_documents:
+                    raise Blocked("journal_documents_changed")
+            observation["documents"] = pinned
             materials = row["materials"]
             body = render_template(artifact(root, materials[queue.value + "_letter"], "template").decode(),
                                    materials.get("variables", {}))
@@ -264,7 +352,7 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
         return result
 
 
-def queue_snapshot(batch, scratch, now):
+def queue_snapshot(batch, scratch, now, *, autonomous=False):
     try:
         queue = batch["queue"]
         if (queue.get("coverage_verified") is not True
@@ -274,16 +362,16 @@ def queue_snapshot(batch, scratch, now):
         rows = page_rows(queue["pages"])
         used = [sent_time(item["sendAt"]) for item in rows]
         path = scratch / "explicit-settings.json"
-        path.write_text(json.dumps(dict(settings, weekdays=list(range(1, 8)))), encoding="utf-8")
+        path.write_text(json.dumps(settings if autonomous else dict(settings, weekdays=list(range(1, 8)))), encoding="utf-8")
         return path, [slot for slot in used if slot > now]
     except (Blocked, KeyError, AttributeError, ValueError, TypeError):
         return None, None
 
 
-def run(batch, root, scratch, now, repeat=False, synthetic=False, *, journal_store=None, crm=None):
+def run(batch, root, scratch, now, repeat=False, synthetic=False, *, journal_store=None, crm=None, autonomous=False):
     if crm is not None and (not synthetic or journal_store is None or type(crm) is not FakeCRM):
         raise Blocked("crm_export_requires_isolated_demo_journal")
-    settings, used = queue_snapshot(batch, scratch, now)
+    settings, used = queue_snapshot(batch, scratch, now, autonomous=autonomous)
     store = journal_store
     if store is None:
         store = ReservationStore(scratch / "repeat-contact.sqlite", clock=lambda: now,
@@ -310,7 +398,7 @@ def run(batch, root, scratch, now, repeat=False, synthetic=False, *, journal_sto
                 decision = {"status": "HOLD", "reason": "conflicting_batch_identity"}
             else:
                 decision = plan(row, batch, root, settings, slots, store, now,
-                                synthetic=synthetic, journal=journal_store is not None, crm=crm)
+                                synthetic=synthetic, journal=journal_store is not None, crm=crm, autonomous=autonomous)
             results.append({"row": index, **decision})
         return results
 
@@ -374,6 +462,7 @@ def demo(root, now):
         key = key_for(org, original, queue)
         evidence = dict(organization_id=org, recipient_id=recipient, selected_email_id=original,
                         checked_at=stamp, valid_until=end, complete=True, schema_verified=True,
+                        inbound_checked_at=stamp, inbound_coverage_verified=True,
                         recipient_email=label + "@example.invalid", recipient_bound=True,
                         new_address_pending=False, delivery="no_known_dsn", dsn_bound=None,
                         replied=False, refused=False, consent_withdrawn=False, negotiating=False,
@@ -439,10 +528,11 @@ def demo(root, now):
             materials.update(
                 checklist=[dict(dossier_sha256="a" * 64, evidence_sha256="b" * 64,
                                 url="https://example.invalid", observed_at=stamp, action="fixture",
-                                priority="fixture", acceptance="fixture")],
+                                priority="fixture", acceptance="fixture", owner="fixture")],
                 coupon=dict(code=key, proposal_email_id=original, proposal_document_id="doc-" + label,
                             proposal_sha256=materials["sent_proposal"]["sha256"], currency="XXX",
-                            original_price="100", final_price="90", discount_amount="10",
+                            original_price="100", final_price="85", discount_amount="15",
+                            extended_original_price="200", extended_final_price="170",
                             activation_terms="fixture only",
                             expires_at_rule="actual_third_sent_moscow_plus_7_calendar_days"),
                 coupon_expiry_mode="reference_actual_sent_in_approved_document",

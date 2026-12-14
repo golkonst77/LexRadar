@@ -195,7 +195,7 @@ def ensure_call_task(api, row, email, save, *, apply=True):
     return 'CONFIRMED'
 
 
-def campaign_bindings(journals=JOURNALS):
+def campaign_bindings(journals=JOURNALS, *, proposal_identity=False):
     """Exact saved export IDs, never a subject substring or a shared Account."""
     bindings, conflicts, warnings = {}, set(), []
     for path in journals:
@@ -230,7 +230,12 @@ def campaign_bindings(journals=JOURNALS):
                               and action.get('sha256') == entry.get('sha256')) else None
                 binding = {'account_id': aid, 'document_id': doc,
                            'attachment_id': action.get('id') if doc else None,
-                           'source_id': action.get('sourceId') if doc else None}
+                           'source_id': action.get('sourceId') if doc else None,
+                           'proposal_sha256': entry.get('sha256') if doc else None}
+                if proposal_identity and doc and steps.get('document_file', {}).get('id') == action['sourceId']:
+                    identity = entry.get('binding') or {}
+                    binding.update(site_url=identity.get('website'), recipient=identity.get('email'),
+                                   proposal_filename=action.get('name'))
                 validated.append((eid, binding))
             for eid, binding in validated:
                 if eid in bindings and bindings[eid] != binding:
@@ -330,8 +335,8 @@ def mailing_records(directory):
     return records
 
 
-def control_bindings(directory, journals):
-    bindings, warnings = campaign_bindings(journals)
+def control_bindings(directory, journals, *, proposal_identity=False):
+    bindings, warnings = campaign_bindings(journals, proposal_identity=proposal_identity)
     for eid, row in mailing_records(directory).items():
         aid = row.get('account_id')
         if row.get('binding_hold') or not isinstance(aid, str) or not ID.fullmatch(aid):

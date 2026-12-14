@@ -1286,31 +1286,31 @@ form.addEventListener('submit', () => {
                                                prepare=prepare, simulate=None if prepare else preview,
                                                admission=values.get('return') == ['admission'])
         if urlsplit(self.path).path == '/second-touch/approve':
-            from control_mail_health import timestamp
             from control_second_touch import approve_from_ui
             from src.lexradar.contact_reservation import Blocked
 
             eid, version, action = (values.get(key, [''])[0] for key in ('email_id', 'content', 'action'))
             fields = {
                 'render': set(),
-                'legal': {'operator', 'expires', 'confirm'},
+                'reject': {'operator', 'reason', 'pdf_hash'},
                 'contact': {'operator', 'source', 'permission', 'recipient_source', 'confirm', 'stops'},
+                'contact_evidence': {'operator', 'source', 'permission', 'recipient_source', 'confirm'},
             }
             if (action not in fields or set(values) != fields[action] | {'csrf', 'email_id', 'content', 'action'}
                     or any(len(value) != 1 for value in values.values())
                     or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', eid)
                     or not re.fullmatch(r'[0-9a-f]{64}', version)
+                    or ('pdf_hash' in values and not re.fullmatch(r'[0-9a-f]{64}', values['pdf_hash'][0]))
                     or any(values.get(key, ['yes']) != ['yes'] for key in ('confirm', 'stops'))):
                 return self.html('<h1>Проверьте поля подтверждения</h1>', 400)
             inputs = {key: values[key][0].strip() for key in fields[action] - {'confirm', 'stops'}}
             if any(not 1 <= len(value) <= (120 if key == 'operator' else 500)
                    for key, value in inputs.items()):
                 return self.html('<h1>Укажите проверяемые основания и имя проверяющего</h1>', 400)
-            expires = timestamp(inputs.pop('expires', None))
             location = '/second-touch/candidate/' + eid
             try:
                 approve_from_ui(self.server.state_dir, eid, version, inputs.pop('operator', ''),
-                                inputs.pop('source', ''), action=action, expires=expires, **inputs)
+                                inputs.pop('source', ''), action=action, **inputs)
             except (Blocked, OSError, ValueError, TypeError, KeyError) as exc:
                 reason = str(exc) if isinstance(exc, Blocked) else 'individual_review_unconfirmed'
                 return self.html('<h1>HOLD</h1><p>' + esc(self.second_touch_reason(reason)) + '</p>'
@@ -2041,6 +2041,9 @@ form.addEventListener('submit', () => {
                             for touch, stage in enumerate(('Первое', 'Второе', 'Третье'), 1))
         assigned = sum(bool(row.get('crm_send_at')) for row in rows)
         content += f'<p>{counts} · Назначено в CRM {assigned}</p>'
+        technical_ready = sum(row.get('technical_ready') is True for row in rows)
+        if technical_ready:
+            content += f'<p>Комплекты технически готовы · {technical_ready}</p>'
         mode = 'Симуляция' if schedule or local_preview else 'Только сверка'
         content += f'<p>{mode} · Последняя успешная сверка EspoCRM ' + esc(checked) + '</p>'
         if schedule and not stale:
@@ -2296,7 +2299,7 @@ form.addEventListener('submit', () => {
             'client_pdf_not_rendered': 'Клиентский PDF ещё не сформирован',
             'render_binding_unconfirmed': 'PDF не совпадает с проверенной версией документа',
             'chromium_render_unavailable': 'Chromium не смог сформировать документ',
-            'approval_missing_stress_test_pdf': 'Текущая версия клиентского PDF ожидает юридического утверждения',
+            'approval_missing_stress_test_pdf': 'PDF виртуальной жалобы ещё не подготовлен',
             'approval_invalid_stress_test_pdf': 'Юридическое утверждение текущей версии PDF просрочено или недействительно',
             'approval_missing_legal_registry': 'Текущая версия реестра юридических источников не утверждена',
             'approval_invalid_legal_registry': 'Утверждение реестра юридических источников просрочено или недействительно',
@@ -2329,15 +2332,18 @@ form.addEventListener('submit', () => {
             'proposal_dossier_identity_conflict': 'Домен или адресат расходится с журналом экспорта',
             'proposal_dossier_evidence_conflict': 'Противоречивые данные о происхождении КП',
             'proposal_dossier_integrity_unverified': 'Целостность досье не подтверждена',
-            'stress_test_not_generated': 'Стресс-тест ещё не подготовлен',
+            'stress_test_not_generated': 'PDF виртуальной жалобы ещё не подготовлен',
+            'original_proposal_findings_unavailable': 'В исходном КП не удалось подтвердить недостатки по результатам первого аудита',
             'no_supported_audit_episodes': 'В досье нет эпизодов, подтверждённых для сценария',
             'stress_test_render_failed': 'Chromium не сформировал PDF',
             'html_pdf_render_failed': 'Chromium не сформировал PDF',
             'stress_test_pdf_unavailable': 'PDF ещё не сформирован',
-            'stress_test_internal_review_pending': 'Стресс-тест ожидает юридической проверки',
+            'stress_test_internal_review_pending': 'Требуется сформировать PDF по исходному КП',
+            'pdf_version_rejected': 'Оператор отклонил эту версию PDF',
             'contact_eligibility_unverified': 'Коммерческий допуск для этого документа не подтверждён',
             'rag_failed': 'Юридическая проверка RAG не пройдена',
-            'second_touch_attachments_outdated': 'Срок изменился. Подготовьте PDF повторно для обновления комплекта',
+            'second_touch_attachments_outdated': 'Состав вложений требует актуальной сверки',
+            'operator_contact_evidence_stale': 'Истёк срок подтверждения контакта оператором',
             'individual_stage_review_unconfirmed': 'Нужна индивидуальная проверка комплекта',
             'human_reply': 'Клиент ответил',
             'refusal': 'Клиент отказался от контакта',
@@ -2352,7 +2358,7 @@ form.addEventListener('submit', () => {
             'inbound_message_kind_unconfirmed': 'Не определён тип входящего письма',
             'inbound_binding_conflict': 'Адресат или привязка к клиенту не подтверждены',
             'inbound_dsn_details_unconfirmed': 'Не подтверждены реквизиты уведомления о недоставке',
-            'crm_repeat_package_ready': 'Комплект готов к проверке',
+            'crm_repeat_package_ready': 'Комплект технически готов, контакт подтверждён',
             'third_coupon_send_date_unconfirmed': 'Нельзя подтвердить срок купона от фактической отправки',
             'crm_preview_stale': 'Снимок EspoCRM устарел',
             'imap_not_fresh_ok': 'Mail Health не подтверждает доступность входящей почты',
@@ -2364,6 +2370,9 @@ form.addEventListener('submit', () => {
             'lawful_contact_unconfirmed': 'Основание для контакта не подтверждено',
             'stage_permission_unconfirmed': 'Основание для второго касания не подтверждено',
             'legal_review_or_render_hold': 'Нет юридического допуска для PDF сценария',
+            'pdf_version_rejected': 'Эта версия PDF отклонена юристом',
+            'client_pdf_not_rendered': 'Проверенный клиентский PDF ещё не подготовлен',
+            'current_individual_preview_required': 'Для коммерческого допуска требуется свежая сверка',
             'selected_package_not_previewed': 'Организация отсутствует в сохранённой сверке EspoCRM',
             'selected_package_changed_or_held': 'Комплект или допуск изменился. Откройте свежий предпросмотр.',
             'saved_transfer_package_changed': 'Сохранённая попытка относится к другому комплекту или подключению. Нужна ручная сверка.',
@@ -2531,7 +2540,7 @@ form.addEventListener('submit', () => {
             message = 'Симуляция приостановлена' if simulate is not None else 'PDF комплекта недоступен'
             return self.html(content + '<p>' + message + ' · '
                              + esc(self.second_touch_reason(detail)) + '</p>', 409 if prepare or simulate else 200)
-        content += '<p>PDF готов · юридический статус ' + esc(package['legal_status']) + '</p>'
+        content += '<p>PDF виртуальной жалобы сформирован по исходному КП.</p>'
         content += '<ul>'
         for filename, title in (('original.pdf', 'Исходное КП'), ('stress-test.pdf', 'PDF стресс-теста'),
                                 ('internal.html', 'HTML стресс-теста')):
@@ -2564,7 +2573,7 @@ form.addEventListener('submit', () => {
             report, _, checked, crm_only = ui_admission_snapshot(state)
         except Blocked:
             return self.html(content + '<p>HOLD · Сохранённая сверка недоступна.</p>')
-        content += '<p>Последняя сверка · ' + esc(checked.isoformat() if checked else '—') + '</p>'
+        content += self.second_touch_snapshot_times(state, report, crm_only)
         now = datetime.now(timezone.utc)
         fresh = checked and now - MAX_AGE <= checked <= now and not report.get('refresh_failed')
         if not fresh:
@@ -2577,9 +2586,11 @@ form.addEventListener('submit', () => {
             if row.get('status') == 'READY':
                 expiry = timestamp(row.get('evidence_valid_until'))
                 reason = 'crm_repeat_package_ready' if fresh and expiry and now <= expiry else 'crm_preview_stale'
-            groups.setdefault(reason, []).append(row)
-        for reason, rows in groups.items():
-            content += f'<details><summary>{esc(self.second_touch_reason(reason))} · {len(rows)}</summary><ul>'
+            groups.setdefault((row.get('technical_ready'), reason), []).append(row)
+        for (technical_ready, reason), rows in groups.items():
+            technical = {True: 'Комплект технически готов · ',
+                         False: 'Техническая проверка не пройдена · '}.get(technical_ready, '')
+            content += f'<details><summary>{technical}{esc(self.second_touch_reason(reason))} · {len(rows)}</summary><ul>'
             for row in rows:
                 label = row.get('organization') or row.get('recipient') or row['email_id']
                 content += '<li>' + link('/second-touch/candidate/' + row['email_id'], label)
@@ -2587,14 +2598,27 @@ form.addEventListener('submit', () => {
             content += '</ul></details>'
         self.html(content)
 
+    @staticmethod
+    def second_touch_snapshot_times(state, report, crm_only):
+        from control_mail_health import read
+        from control_second_touch import CRM_REPORT, REPORT
+
+        crm = report if crm_only else read(state / CRM_REPORT)
+        autonomous = read(state / REPORT) if crm_only else report
+        return (
+            '<p>Сверка EspoCRM для повторных касаний · ' + esc(crm.get('checked_at') or '—') + '<br>'
+            'Автономная сверка CRM и INBOX · ' + esc(autonomous.get('checked_at') or '—') + '<br>'
+            'Источник для этой страницы · ' + ('сверка повторных касаний' if crm_only else 'автономная сверка')
+            + '</p>')
+
     def second_touch_candidate(self, email_id, file=None):
         from control_mail_health import read, timestamp
         from control_sales_dry_run import MAX_AGE
-        from control_second_touch import (DOSSIER_REPORT, OPERATOR_APPROVALS, OPERATOR_EVIDENCE,
-                                          artifact, digest, material_approvals, repeat_enabled,
-                                          technical_preview, ui_admission_package, ui_contact_review, ui_pdf_manifest)
+        from control_second_touch import (OPERATOR_APPROVALS, OPERATOR_EVIDENCE, artifact, material_approvals,
+                                          repeat_enabled, second_touch_contact_evidence, ui_admission_package,
+                                          ui_contact_review, ui_pdf_candidate)
         from src.lexradar.contact_admission import Queue, individual_review
-        from src.lexradar.contact_materials import reviewed_stress_html
+        from src.lexradar.contact_materials import INHERITED_COMPLAINT_VERSION, inherited_complaint_html
         from src.lexradar.contact_reservation import Blocked
 
         state = getattr(self.server, 'crm_repeat_state', None) or self.server.state_dir
@@ -2607,23 +2631,30 @@ form.addEventListener('submit', () => {
         now = datetime.now(timezone.utc)
         checked = timestamp(report.get('checked_at'))
         fresh = checked and now - MAX_AGE <= checked <= now and not report.get('refresh_failed')
-        writable = not (getattr(self.server, 'maintenance', False) or getattr(self.server, 'local_crm_repeat', False))
+        writable = (state == self.server.state_dir and not getattr(self.server, 'maintenance', False)
+                    and not getattr(self.server, 'local_crm_repeat', False))
         materials = package.get('materials', {})
         variables = materials.get('variables', {})
         content = '<p>' + link('/second-touch', 'К списку организаций') + '</p>'
         content += '<h1>' + esc(variables.get('organization_name') or row.get('organization') or email_id) + '</h1>'
         content += '<p>' + esc(variables.get('site_url') or '—') + ' · ' + esc(row.get('recipient') or '—') + '</p>'
+        content += self.second_touch_snapshot_times(state, report, crm_only)
+        if not writable:
+            content += '<p>Режим просмотра. Запись решений доступна в рабочем Control Center.</p>'
         saved = parse_qs(urlsplit(self.path).query).get('saved', [''])[0]
         messages = {
             'render': 'PDF подготовлен. Новая версия появится после очередной сверки.',
-            'legal': 'Утверждение этой версии PDF записано.',
+            'reject': 'Отклонение клиентского PDF записано.',
             'contact': 'Основание и актуальность адресата записаны. Допуск пересчитается при очередной сверке.',
+            'contact_evidence': 'Подтверждения контакта записаны. Коммерческий допуск ожидает проверки.',
         }
         if saved in messages:
             content += '<p role="status">' + messages[saved] + '</p>'
         reasons = []
         if row.get('status') != 'READY':
             reasons.append(row.get('reason'))
+        if row.get('technical_reason'):
+            reasons.append(row['technical_reason'])
         expiry = timestamp(row.get('evidence_valid_until'))
         if not fresh or (row.get('status') == 'READY' and (not expiry or now > expiry)):
             reasons.append('crm_preview_stale')
@@ -2638,51 +2669,25 @@ form.addEventListener('submit', () => {
         if row.get('schedule_blocker'):
             reasons.append(row['schedule_blocker'])
 
-        diagnostic = read(state / DOSSIER_REPORT).get('rows', {}).get(email_id, {})
         original = materials.get('sent_proposal')
-        internal = None
-        if original and diagnostic.get('original') == original and diagnostic.get('dossier') == materials.get('dossier'):
-            bundle = diagnostic.get('bundle') or {}
-            reasons.extend(bundle.get('blockers', []) if not materials.get('stress_test_pdf') else [])
-            if diagnostic.get('generation_error') and not materials.get('stress_test_pdf'):
-                reasons.append(diagnostic['generation_error'])
+        pdf, legal_html, approved, decision = None, None, False, {}
+        inherited = materials.get('complaint_basis') == INHERITED_COMPLAINT_VERSION
+        if inherited:
             try:
-                technical = technical_preview(state, email_id, crm_only=crm_only)
-                internal = artifact(state, technical['html'], 'template')
-            except errors as exc:
-                if not materials.get('stress_test_pdf'):
-                    reasons.append(str(exc) if isinstance(exc, Blocked) else 'stress_test_pdf_unavailable')
-
-        pdf, legal_html, approved = None, None, False
-        review = materials.get('legal_validation', {})
-        if package:
-            try:
-                if review.get('client_release_allowed') is False:
-                    raise Blocked('legal_review_or_render_hold')
-                approvals = material_approvals(read(state / OPERATOR_EVIDENCE), state)
-                legal_html = reviewed_stress_html(state, materials, approvals, now).encode()
+                legal_html = inherited_complaint_html(state, materials).encode()
                 record = materials.get('stress_test_pdf')
-                if not record:
-                    raise Blocked('client_pdf_not_rendered')
-                if (review.get('html_sha256') != digest(legal_html)
-                        or review.get('artifact_sha256') != record['sha256']
-                        or (internal and bundle['pdf']['sha256'] == record['sha256'])):
-                    raise Blocked('render_binding_unconfirmed')
-                pdf = artifact(state, record, 'pdf')
-                ui_pdf_manifest(state, package, approvals, now)
-                approved = True
+                if record:
+                    approvals = material_approvals(read(state / OPERATOR_EVIDENCE), state)
+                    pdf, decision = ui_pdf_candidate(state, package, approvals, now)
+                    approved = not decision.get('rejection_reason')
             except errors as exc:
-                reasons.append(str(exc) if isinstance(exc, Blocked) else 'legal_review_or_render_hold')
+                reasons.append(str(exc) if isinstance(exc, Blocked) else 'render_binding_unconfirmed')
         elif row.get('age_days', 0) >= 5:
             reasons.append('individual_package_missing_or_incomplete')
 
         if file:
             try:
-                raw = {'legal.html': legal_html, 'client.pdf': pdf, 'internal.html': internal}.get(file)
-                if file == 'internal.pdf' and internal:
-                    raw = artifact(state, technical['attachments'][0], 'pdf')
-                if file == 'checklist.html' and internal and bundle.get('checklist_html'):
-                    raw = artifact(state, bundle['checklist_html'], 'template')
+                raw = {'legal.html': legal_html, 'client.pdf': pdf}.get(file)
                 if file == 'original.pdf' and original:
                     raw = artifact(state, original, 'pdf')
             except errors:
@@ -2691,58 +2696,31 @@ form.addEventListener('submit', () => {
                 return self.respond(200, raw, 'application/pdf' if file.endswith('.pdf') else 'text/html; charset=utf-8')
             return self.html('<h1>Материал недоступен</h1>', 404)
 
-        content += '<h2>Внутренний сценарий</h2>'
-        if internal:
-            count = len(re.findall(rb'<article class="episode(?: |")', internal))
-            content += f'<p>PDF подготовлен · отображаемых эпизодов {count} · для внутренней проверки.</p>'
-            content += '<p>' + link(base + '/internal.pdf', 'Открыть внутренний PDF') + ' · '
-            content += link(base + '/internal.html', 'Открыть внутренний HTML')
-            if bundle.get('checklist_html'):
-                content += ' · ' + link(base + '/checklist.html', 'Открыть внутренний чек-лист')
-            content += '</p>'
-        else:
-            content += '<p>Подготовленный внутренний PDF недоступен.</p>'
-        if (writable and fresh and not internal and package.get('dossier_status') == 'matched'
-                and row.get('age_days', 0) >= 5 and (not crm_only or row.get('crm_status') == 'Sent')):
-            scope = 'crm' if crm_only else 'local'
-            content += ('<form method="post" action="/second-touch/prepare">'
-                        '<input type="hidden" name="return" value="admission">'
-                        f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
-                        f'<input type="hidden" name="email_id" value="{esc(email_id)}">'
-                        f'<input type="hidden" name="scope" value="{scope}">'
-                        '<button>Подготовить внутренний PDF</button></form>')
+        content += '<h2>Виртуальная жалоба по исходному КП</h2>'
         if original:
             content += '<p>' + link(base + '/original.pdf', 'Открыть исходное КП') + '</p>'
-
-        content += '<h2>Клиентский документ</h2>'
-        if pdf:
-            count = len(re.findall(rb'<article class="episode(?: |")', legal_html))
-            status = 'юридически утверждён' if approved else 'ожидает юридического утверждения'
-            content += f'<p>PDF подготовлен · отображаемых эпизодов {count} · {status}.</p>'
-            content += '<p>Версия ' + esc(record['version']) + ' · SHA-256 <code>' + esc(record['sha256']) + '</code></p>'
-            content += '<p>' + link(base + '/client.pdf', 'Открыть клиентский PDF') + '</p>'
-        else:
-            content += '<p>Клиентский PDF недоступен.</p>'
         if legal_html:
-            content += (
-                '<details><summary>Доказательства, нормы и условия применимости санкций</summary>'
-                f'<iframe src="{base}/legal.html" title="Юридическая проверка" sandbox loading="lazy" '
-                'style="width:100%;height:28rem"></iframe></details>')
+            content += '<p>' + link(base + '/legal.html', 'Открыть жалобу') + '</p>'
+        if pdf:
+            content += '<p>' + link(base + '/client.pdf', 'Открыть PDF') + '</p>'
+            if approved and row.get('technical_ready'):
+                content += '<p>Комплект технически готов.</p>'
+            if decision.get('rejection_reason'):
+                content += '<p>Причина отклонения · ' + esc(decision['rejection_reason']) + '</p>'
+        else:
+            content += '<p>PDF ещё не готов.</p>'
 
-        individual = read(state / OPERATOR_APPROVALS).get(email_id, {}).get('legal_red_team', {})
+        reviews = read(state / OPERATOR_APPROVALS).get(email_id, {})
+        individual = reviews.get('legal_red_team', {})
         expires = timestamp(individual.get('valid_until'))
         reviewed_at = timestamp(individual.get('checked_at'))
         confirmed = (package and reviewed_at and expires and now - MAX_AGE <= reviewed_at <= now <= expires
                      and individual_review(individual, Queue.LEGAL_RED_TEAM, row['account_id'], email_id,
                                            row['recipient'], package.get('content_sha256'))
                      and individual.get('permission_evidence') and individual.get('recipient_evidence'))
-        content += '<h2>Коммерческий контакт</h2>'
-        if confirmed:
-            content += '<p>Основание и актуальность получателя подтверждены до ' + esc(expires.isoformat()) + '.</p>'
-        elif row.get('status') != 'READY' or not fresh:
-            reasons.extend(('lawful_contact_unconfirmed', 'recipient_review_unconfirmed'))
-
-        if writable and fresh and package.get('content_sha256') and row.get('age_days', 0) >= 5:
+        can_review = (writable and inherited and package.get('content_sha256') and package.get('dossier_status') == 'matched'
+                      and row.get('age_days', 0) >= 5)
+        if can_review:
             fields = (
                 f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
                 f'<input type="hidden" name="email_id" value="{esc(email_id)}">'
@@ -2750,35 +2728,60 @@ form.addEventListener('submit', () => {
             form = '<form method="post" action="/second-touch/approve">' + fields
             operator = '<label>Имя проверяющего <input name="operator" required maxlength="120"></label>'
             if legal_html and not pdf:
-                content += form + '<button name="action" value="render">Подготовить клиентский PDF</button></form>'
-            if pdf and not approved:
+                content += form + '<button name="action" value="render">Подготовить PDF</button></form>'
+            if pdf and approved:
                 content += (form + operator +
-                            '<label>Утверждение действует до (ISO 8601 с часовым поясом) '
-                            '<input name="expires" required placeholder="2026-12-31T18:00:00+03:00"></label>'
-                            '<label><input type="checkbox" name="confirm" value="yes" required> '
-                            'Сверены PDF, доказательства, нормы, условия и исключения по каждому эпизоду</label>'
-                            '<button name="action" value="legal">Утвердить версию PDF</button></form>')
-            contact_ready = False
+                            f'<input type="hidden" name="pdf_hash" value="{esc(record["sha256"])}">'
+                            '<label>Причина отклонения <input name="reason" required maxlength="500"></label>'
+                            '<button name="action" value="reject">Отклонить PDF</button></form>')
+        content += '<h2>Коммерческий контакт</h2>'
+        pending = reviews.get('contact_evidence', {})
+        if crm_only and inherited and package:
             try:
-                ui_contact_review(state, report, row, crm_only, now)
+                _, _, expires = second_touch_contact_evidence(package, reviews, now)
             except Blocked as exc:
                 reasons.append(str(exc))
+                confirmed = False
             else:
-                contact_ready = approved
-            if contact_ready:
-                content += (form + operator +
+                confirmed = True
+        if confirmed and (crm_only or approved):
+            content += '<p>Основание и актуальность получателя подтверждены до ' + esc(expires.isoformat()) + '.</p>'
+        elif package and pending.get('content_sha256') == package.get('content_sha256'):
+            content += '<p>Подтверждения сохранены · ' + esc(pending['checked_at']) + '. Допуск ожидает проверки.</p>'
+        else:
+            content += '<p>Основание контакта и актуальность получателя ожидают подтверждения.</p>'
+        if can_review:
+            contact_values = pending if (pending.get('account_id') == row['account_id']
+                                         and pending.get('recipient') == row['recipient']) else {}
+            contact_ready = crm_only
+            if not crm_only:
+                try:
+                    ui_contact_review(state, report, row, crm_only, now)
+                except Blocked as exc:
+                    reasons.append(str(exc))
+                else:
+                    contact_ready = fresh and approved
+            content += (form + '<label>Имя проверяющего <input name="operator" required maxlength="120" '
+                            f'value="{esc(contact_values.get("operator", ""))}"></label>'
                             '<label>Законное основание для второго коммерческого контакта и ссылка на подтверждение '
-                            '<input name="permission" required maxlength="500"></label>'
+                            '<input name="permission" required maxlength="500" '
+                            f'value="{esc(contact_values.get("permission_evidence", ""))}"></label>'
                             '<label>Источник и дата проверки актуальности указанного адреса '
-                            '<input name="recipient_source" required maxlength="500"></label>'
-                            '<label>Ссылка на индивидуальную проверку комплекта '
-                            '<input name="source" required maxlength="500"></label>'
+                            '<input name="recipient_source" required maxlength="500" '
+                            f'value="{esc(contact_values.get("recipient_evidence", ""))}"></label>'
+                            + ('<label>Источник подтверждений оператора ' if crm_only
+                               else '<label>Ссылка на индивидуальную проверку комплекта ')
+                            + '<input name="source" required maxlength="500" '
+                            f'value="{esc(contact_values.get("evidence_source", ""))}"></label>'
                             '<label><input type="checkbox" name="confirm" value="yes" required> '
-                            'Основание охватывает указанного получателя и это касание. Получатель, содержание, '
-                            'исходное КП и вложения сверены.</label>'
-                            '<label><input type="checkbox" name="stops" value="yes" required> '
-                            'Проверены переговоры, договор, отзыв, запрет, HOLD, смена адреса и дубли</label>'
-                            '<button name="action" value="contact">Подтвердить коммерческий контакт</button></form>')
+                            'Основание охватывает указанного получателя и это касание. Актуальность адреса подтверждена.'
+                            + ('' if crm_only or not contact_ready
+                               else ' Получатель, содержание, исходное КП и вложения сверены.')
+                            + ('</label><label><input type="checkbox" name="stops" value="yes" required> '
+                               'Проверены переговоры, договор, отзыв, запрет, HOLD, смена адреса и дубли</label>'
+                               '<button name="action" value="contact">Подтвердить коммерческий контакт</button>'
+                               if contact_ready else '</label><button name="action" value="contact_evidence">'
+                               'Сохранить подтверждения контакта</button>') + '</form>')
         if reasons := list(dict.fromkeys(filter(None, reasons))):
             content += '<h2>Причины HOLD</h2><ul>' + ''.join(
                 '<li>' + esc(self.second_touch_reason(reason)) + '</li>' for reason in reasons) + '</ul>'

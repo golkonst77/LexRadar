@@ -143,3 +143,25 @@ def assess_contact(
     if snapshot.materials_validated is not True:
         return admission.model_copy(update={"allowed": False, "reason": "unconfirmed_materials_validated"})
     return admission
+
+
+INDIVIDUAL = "individual_business_correspondence"
+OWNER_POSITION = "LexRadar v1.0"
+
+
+def individual_review(review, queue, account_id, original_id, recipient, content_sha256):
+    """Operator approval of this exact material set and recipient for one touch."""
+    return isinstance(review, dict) and all((
+        review.get("basis") == INDIVIDUAL,
+        review.get("position") == OWNER_POSITION,
+        review.get("stage") == queue.value,
+        review.get("account_id") == account_id,
+        review.get("original_email_id") == original_id,
+        review.get("recipient") == recipient,
+        review.get("content_sha256") == content_sha256,
+        review.get("individual_content") is True,
+        review.get("recipient_matches") is True,
+        review.get("linked_to_original_proposal") is True,
+        all(isinstance(review.get(key), str) and review[key].strip()
+            for key in ("operator", "evidence_source")),
+    ))

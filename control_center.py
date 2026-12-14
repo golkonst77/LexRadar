@@ -621,10 +621,9 @@ class ControlHandler(Pages, BaseHTTPRequestHandler):
             self.send_header("Refresh", str(self.refresh_seconds))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
-        script_policy = ("script-src 'nonce-" + self.followup_nonce + "'; "
-                         if getattr(self, 'followup_nonce', None) else '')
-        if getattr(self, 'home_nonce', None):
-            script_policy = "script-src 'nonce-" + self.home_nonce + "'; connect-src 'self'; "
+        nonces = [getattr(self, name, None) for name in ('home_nonce', 'followup_nonce', 'operation_nonce')]
+        allowed = ' '.join(f"'nonce-{nonce}'" for nonce in nonces if nonce)
+        script_policy = f"script-src {allowed}; connect-src 'self'; " if allowed else ''
         self.send_header("Content-Security-Policy", "default-src 'none'; " + script_policy + "style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(body)

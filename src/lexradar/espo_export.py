@@ -15,11 +15,13 @@ from datetime import UTC, date, datetime
 from http import HTTPStatus
 from http.client import HTTPException
 from pathlib import Path
+from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 API_URL = 'http://192.168.233.105/api/v1/'
+PUBLIC_API_URL = 'https://crm.prostoburo.com/api/v1/'
 SENDER = 'golwebstudio@bk.ru'
 APPROVED_TEMPLATE = Path(__file__).with_name('espo_email.json')
 MAX_PDF = 10 * 1024 * 1024
@@ -42,7 +44,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class API:
-    def __init__(self):
+    def __init__(self, *, base_url=None):
         key = os.environ.get('ESPO_API_KEY')
         path = Path.home() / '.config/lexradar/espo.env'
         if not key and path.exists():
@@ -53,9 +55,19 @@ class API:
             raise Hold('ESPO_API_KEY missing')
         self.failures = deque(maxlen=16)
         self.key = key
-        self.opener = build_opener(NoRedirect)
+        self.base_url = base_url
+        # Keep the configured origin as the checkpoint identity.
+        self.request_url = base_url or API_URL
+        if self.request_url == PUBLIC_API_URL and os.environ.get('LEXRADAR_ESPO_LAN') == '1':
+            self.request_url = API_URL
+        self.opener = (build_opener(ProxyHandler({}), NoRedirect) if self.request_url == API_URL
+                       else build_opener(NoRedirect))
+        self.request_count = 0
+        self._request_lock = Lock()
 
     def request(self, method, route, payload=None, *, binary=False):
+        with self._request_lock:
+            self.request_count += 1
         started = time.monotonic()
         path = route.partition('?')[0]
         entity, *parts = path.split('/')
@@ -88,7 +100,7 @@ class API:
                     host_end = host_start + len(host)
                     payload = dict(payload, website=website[:host_start] +
                                    host.encode('idna').decode('ascii') + website[host_end:])
-            request = Request(API_URL + route, method=method,
+            request = Request(self.request_url + route, method=method,
                               headers={'X-Api-Key': self.key, 'Content-Type': 'application/json'},
                               data=None if payload is None else json.dumps(payload).encode())
             with self.opener.open(request, timeout=15) as response:

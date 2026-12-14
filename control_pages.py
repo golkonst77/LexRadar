@@ -16,7 +16,7 @@ from control_results import read_file
 
 
 CHECKBOX_FREE_ACTIONS = frozenset({'/collect/preview', '/collect', '/analysis/preview',
-                                  '/analysis', '/holds/retry', '/crm/preview'})
+                                  '/analysis', '/holds/retry', '/crm/preview', '/autonomous/recheck-inbound'})
 
 
 def esc(value):

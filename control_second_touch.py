@@ -22,7 +22,8 @@ from control_mailing import (
 from src.lexradar.contact_admission import INDIVIDUAL, MOSCOW, OWNER_POSITION, Queue, calendar_age
 from src.lexradar.contact_materials import (
     COUPON_CONTRACT_TERMS, COUPON_TEMPLATE, COUPON_TEMPLATE_SHA256, MAX_ARTIFACT, Coupon,
-    artifact, coupon_expiry, material_bytes, published_med_review, review_binding, reviewed_stress_html,
+    COMPLAINT_TEMPLATE_SHA256, INHERITED_COMPLAINT_VERSION, artifact, coupon_expiry,
+    inherited_complaint_html, material_bytes, published_med_review, review_binding, reviewed_stress_html,
 )
 from src.lexradar.contact_reservation import Blocked
 from src.lexradar.espo_export import ADDRESS, API, API_URL, PUBLIC_API_URL, Exporter, Hold, SENDER, check_schema, save
@@ -173,18 +174,23 @@ def verify_original_attachment(api, original, binding, email, account_id, *,
 
 
 def material_approvals(batch, state):
-    approvals = list(batch.get("approvals", []))
-    recorded = {(item.get("role"), item.get("version"), item.get("sha256"), item.get("binding"))
-                for item in approvals}
-    approvals.extend(item for item in read(state / MATERIAL_APPROVALS).values()
-                     if (item.get("role"), item.get("version"), item.get("sha256"), item.get("binding"))
-                     not in recorded)
+    def identity(item):
+        return tuple(item.get(key) for key in ("role", "version", "sha256", "binding"))
+
+    local = load_reconciliation_bundle(state / MATERIAL_APPROVALS, optional=True).values()
+    rejected = {identity(item) for item in local if item.get("rejection_reason")}
+    approvals = [item for item in batch.get("approvals", []) if identity(item) not in rejected]
+    recorded = {identity(item) for item in approvals}
+    approvals.extend(item for item in local if identity(item) not in recorded | rejected
+                     or item.get("version") == INHERITED_COMPLAINT_VERSION and item.get("rejection_reason"))
     return approvals
 
 
 def render_inputs(materials):
     return digest(json.dumps(
-        {key: value for key, value in materials.items() if key not in {"stress_test_pdf", "legal_validation"}},
+        {"complaint_renderer": "legal-red-team-v3.1", "materials": {
+            key: value for key, value in materials.items() if key not in {"stress_test_pdf", "legal_validation"}
+        }},
         sort_keys=True, ensure_ascii=False, separators=(",", ":"),
     ).encode())
 
@@ -220,7 +226,7 @@ def saved_admission(state, *, crm_only=False):
     return preview, admission
 
 
-def diagnose_saved_dossiers(state, journals, *, generate_pilots=False, generator=None,
+def diagnose_saved_dossiers(state, journals, *, generate_pilots=False,
                            email_id=None, crm_only=None):
     """Audit the saved Sent snapshot. Internal artifacts do not enter the approval ledger."""
     from collections import Counter
@@ -274,9 +280,8 @@ def diagnose_saved_dossiers(state, journals, *, generate_pilots=False, generator
                         result[key] = previous[key]
             if email_id is not None or (generate_pilots and domain in PILOTS and pilot_counts[domain] == 1):
                 try:
-                    result["bundle"] = prepare_internal_pilot(
-                        state, dossier, original, variables, binding, generator=generator,
-                        prepare_on_rag_hold=email_id is not None)
+                    rendered = render_prepared(state, eid, row=package)
+                    result["inherited_pdf"] = rendered["output"]
                     result.pop("generation_error", None)
                 except (Blocked, OSError, ValueError, TypeError, KeyError) as exc:
                     result["generation_error"] = str(exc) if isinstance(exc, Blocked) else type(exc).__name__
@@ -296,108 +301,21 @@ def diagnose_saved_dossiers(state, journals, *, generate_pilots=False, generator
     return dict(total=len(results), resolution=categories,
                 reasons=Counter(row["status"] for row in results.values()),
                 admission=Counter(row["admission_reason"] for row in results.values()),
-                pilots={row["domain"]: row.get("bundle") or row.get("generation_error") or row["status"]
+                pilots={row["domain"]: row.get("inherited_pdf") or row.get("generation_error") or row["status"]
                         for row in results.values() if row["domain"] in PILOTS})
 
 
 def prepare_second_touch(state, email_id, *, crm_only=False):
     import fcntl
 
-    with (state / "touch-dossier-diagnostics.lock").open("a") as lock:
+    with (state / "second-touch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return diagnose_saved_dossiers(state, JOURNALS, email_id=email_id, crm_only=crm_only)
-
-
-def prepare_internal_pilot(state, dossier, original, variables, binding, *, generator=None,
-                           prepare_on_rag_hold=False):
-    from datetime import date
-
-    from control_results import read_file
-    from src.lexradar import legal_red_team
-
-    generator = generator or legal_red_team.generate
-    registry = Path(__file__).resolve().parent / "examples/legal-registry.json"
-    templates = {p.name: digest(p.read_bytes()) for p in (APPROVED_TEMPLATE, APPROVED_COVER)}
-    if templates != {APPROVED_TEMPLATE.name: APPROVED_SHA256, APPROVED_COVER.name: COVER_SHA256}:
-        raise Blocked("approved_second_touch_template_mismatch")
-    checklist = legal_red_team.CHECKLIST_TEMPLATE
-    templates[checklist.name] = digest(checklist.read_bytes())
-    sent = date.fromisoformat(variables["proposal_sent_date"])
-    as_of = datetime.now(MOSCOW).date()
-    if sent > as_of:
-        raise Blocked("original_sent_date_in_future")
-    if prepare_on_rag_hold and (as_of - sent).days < 5:
-        raise Blocked("before_five_calendar_days")
-    previous = None
-    if (as_of - sent).days >= 15:
-        name = binding.get("proposal_filename")
-        if (not isinstance(name, str) or not name.lower().endswith(".pdf")
-                or "/" in name or "\\" in name or any(ord(char) < 32 for char in name)):
-            raise Blocked("attachment_filename_unverified")
-        previous = dict(kind="sent_proposal", path=original["path"], filename=name,
-                        sha256=original["sha256"])
-    sources = dict(dossier=dossier, templates=templates, template_version="1.2", cover_version="1.1",
-                   account_name=variables["organization_name"],
-                   previous_sent_date=sent.isoformat(), original_proposal_sha256=original["sha256"],
-                   planned_original_attachment=previous, registry_sha256=digest(registry.read_bytes()),
-                   generator_sha256=digest(Path(sys.modules[generator.__module__].__file__).read_bytes()))
-    if prepare_on_rag_hold:
-        sources["technical_preparation_date_moscow"] = as_of.isoformat()
-    snapshot = digest(json.dumps(sources, sort_keys=True).encode())
-    output = state / "inbound-admission-artifacts" / "production-final-02" / host(dossier["site_url"])
-    for parent in (output, *output.parents):
-        if parent == state:
-            break
-        if parent.is_symlink():
-            raise Blocked("unsafe_internal_render_path")
-    destination = output / f"legal-red-team-{snapshot}-pdf"
-    cached = destination.exists()
-    if not cached:
-        destination = generator((state / dossier["path"]).parent, dossier["site_url"],
-                                              APPROVED_COVER, registry, output, as_of, None,
-                                              confirmed=(sent, previous), sources=sources, snapshot=snapshot)
-    relative = destination.relative_to(state)
-    if json.loads(read_file(state, relative / "sources.json", 100_000)) != sources:
-        raise Blocked("internal_render_sources_changed")
-    validation = json.loads(read_file(state, relative / "validation.json", 100_000))
-    generator_name = getattr(generator, "__name__", type(generator).__name__)
-    generation = dict(generator=f"{generator.__module__}:{generator_name}",
-                      model_response_seconds=None, reason=None)
-    if isinstance(validation.get("generation"), dict):
-        generation.update(validation["generation"])
-    generation["cached"] = cached
-    html = dict(path=str(relative / "risk_scenario.html"), sha256=validation["html_sha256"])
-    html_bytes = read_file(state, html["path"], MAX_ARTIFACT)
-    if digest(html_bytes) != html["sha256"]:
-        raise Blocked("internal_render_html_changed")
-    if (prepare_on_rag_hold and not cached and validation["pdf_status"] == "NOT_TESTED"
-            and validation["supported_episodes"] and "rag_failed" in validation["blockers"]):
-        # Render the generator's internal HTML verbatim and keep its legal HOLD.
-        scenario = json.loads(read_file(state, relative / "risk_scenario.json", MAX_ARTIFACT))
-        extra = {
-            name: read_file(state, relative / name, MAX_ARTIFACT).decode()
-            for name in ("sources.json", "legal-rag-protocol.json", "risk_scenario.md", "checklist-internal.html")
-        }
-        destination = legal_red_team.publish(output, html_bytes.decode(), scenario, validation, extra,
-                                             snapshot=snapshot)
-        relative = destination.relative_to(state)
-        html["path"] = str(relative / "risk_scenario.html")
-        validation = json.loads(read_file(state, relative / "validation.json", 100_000))
-    pdf = next((item for item in validation["attachments"] if item["kind"] == "scenario"), None)
-    if pdf:
-        pdf = dict(path=str(relative / "risk_scenario.pdf"), sha256=pdf["sha256"])
-        artifact(state, pdf, "pdf")
-    checklist_html = None
-    if "checklist_html_sha256" in validation:
-        checklist_html = dict(path=str(relative / "checklist-internal.html"),
-                              sha256=validation["checklist_html_sha256"])
-        if digest(read_file(state, checklist_html["path"], MAX_ARTIFACT)) != checklist_html["sha256"]:
-            raise Blocked("internal_checklist_html_changed")
-    return dict(html=html, pdf=pdf, checklist_html=checklist_html, generation=generation,
-                validation=str(relative / "validation.json"), pdf_status=validation["pdf_status"],
-                sources=str(relative / "sources.json"), status=validation["status"],
-                supported_episodes=validation["supported_episodes"], blockers=validation["blockers"],
-                planned_attachments=["risk_scenario.pdf"] + ([previous["filename"]] if previous else []))
+        _, admission = saved_admission(state, crm_only=crm_only)
+        packages = [row for row in admission["rows"] if row["email_id"] == email_id]
+        if (len(packages) != 1 or packages[0].get("stage") != Queue.LEGAL_RED_TEAM
+                or packages[0].get("materials", {}).get("complaint_basis") != INHERITED_COMPLAINT_VERSION):
+            raise Blocked("individual_package_missing_or_incomplete")
+        return render_prepared(state, email_id, row=packages[0])
 
 
 def prepare_admission(api, state, root, row, binding, email, sent, address, guard, *,
@@ -457,6 +375,11 @@ def prepare_admission(api, state, root, row, binding, email, sent, address, guar
             dossier_status = "proposal_dossier_outside_material_root"
     stage = stage or (Queue(guard["stage"]) if guard else Queue.LEGAL_RED_TEAM)
     if stage == Queue.LEGAL_RED_TEAM:
+        if material.get("legal_validation", {}).get("client_release_allowed") is False:
+            raise Blocked("legal_review_or_render_hold")
+        material["complaint_basis"] = INHERITED_COMPLAINT_VERSION
+        material.pop("stress_test_pdf", None)
+        material.pop("legal_validation", None)
         for role, template, expected, version in (
             ("legal_red_team_html", APPROVED_TEMPLATE, APPROVED_SHA256, "1.2"),
             ("legal_red_team_letter", APPROVED_COVER, COVER_SHA256, "1.1"),
@@ -501,11 +424,11 @@ def prepare_admission(api, state, root, row, binding, email, sent, address, guar
             material[role] = {**record, "sha256": checked}
             if role in roles and role != "industry_review_pdf":
                 hashes[role] = checked
-    if stage == Queue.LEGAL_RED_TEAM and "stress_test_pdf" not in material:
+    if stage == Queue.LEGAL_RED_TEAM and dossier_status == "matched":
         rendered = read(state / RENDERED).get(eid, {})
-        reviews = material.get("legal_validation", {}).get("reviews", [])
-        if (rendered.get("inputs_sha256") == render_inputs(material) and rendered.get("reviews") == reviews
-                and rendered.get("root") == str(root)):
+        if (rendered.get("inputs_sha256") == render_inputs(material)
+                and rendered.get("root") == str(root)
+                and rendered.get("legal_validation", {}).get("status") == "INHERITED"):
             record = rendered["stress_test_pdf"]
             artifact(root, record, "pdf")
             material["stress_test_pdf"] = record
@@ -532,15 +455,28 @@ def prepared_row(package, row, approvals, email, emails, tasks, result_fields, n
     from control_sales_live_read import MARKER
 
     eid, aid = package["email_id"], package["account_id"]
-    approval = approvals[package["stage"]]
-    if (approval.get("account_id") != aid or approval.get("recipient") != package["recipient"]
-            or approval.get("content_sha256") != package["content_sha256"]
-            or approval.get("attachments_sha256") != package["attachments_sha256"]
-            or history is None and approval.get("other_stop_facts_checked") is not True):
-        raise Blocked("individual_stage_review_unconfirmed")
-    approval_time = datetime.fromisoformat(approval["checked_at"])
-    if approval_time > now or history is None and approval_time < now - MAX_AGE:
-        raise Blocked("operator_stop_facts_stale")
+    automatic = history is not None and automatic_second_touch(package)
+    if automatic:
+        approval, approval_time, valid_until = second_touch_contact_evidence(package, approvals, now)
+    else:
+        approval = approvals[package["stage"]]
+        if (approval.get("account_id") != aid or approval.get("recipient") != package["recipient"]
+                or approval.get("content_sha256") != package["content_sha256"]
+                or approval.get("attachments_sha256") != package["attachments_sha256"]
+                or history is None and approval.get("other_stop_facts_checked") is not True):
+            raise Blocked("individual_stage_review_unconfirmed")
+        approval_time = datetime.fromisoformat(approval["checked_at"])
+        if (approval_time > now
+                or (history is None or package["stage"] == Queue.LEGAL_RED_TEAM)
+                and approval_time < now - MAX_AGE):
+            raise Blocked("operator_stop_facts_stale")
+        if package["stage"] == Queue.LEGAL_RED_TEAM:
+            try:
+                valid_until = datetime.fromisoformat(approval["valid_until"])
+            except (KeyError, TypeError, ValueError):
+                raise Blocked("operator_stop_facts_stale") from None
+            if valid_until.tzinfo is None or now > valid_until:
+                raise Blocked("operator_stop_facts_stale")
     row = dict(row or {})
     old_facts = row.get("facts", {})
     def email_snapshot(live, queue):
@@ -601,6 +537,11 @@ def prepared_row(package, row, approvals, email, emails, tasks, result_fields, n
                  checked_at=now, valid_until=(now + MAX_AGE if current_history is not None
                                              else min(now, approval_time) + MAX_AGE),
                  complete=True, schema_verified=True)
+    if automatic:
+        if old_facts.get("lawful_contact") is False:
+            raise Blocked("lawful_contact_unconfirmed")
+        facts.update(lawful_contact=True, permission_evidence=approval["permission_evidence"],
+                     permission_stages=[Queue.LEGAL_RED_TEAM.value], valid_until=valid_until)
     if current_history is None:
         facts.update(delivery="no_known_dsn", dsn_bound=False)
     else:
@@ -626,7 +567,11 @@ def prepared_row(package, row, approvals, email, emails, tasks, result_fields, n
     facts.setdefault("history_reconciled", True)
     facts.setdefault("lawful_contact", None)
     facts.setdefault("permission_evidence", None)
-    row.update(facts=facts, materials=package["materials"], individual_admission=approvals,
+    if automatic:
+        row.pop("individual_admission", None)
+    else:
+        row["individual_admission"] = approvals
+    row.update(facts=facts, materials=package["materials"],
                task_pages=pages(current_tasks), inbound_pages=row.get("inbound_pages", pages([])))
     if current_history is not None:
         row["email_pages"] = pages(history)
@@ -1217,6 +1162,9 @@ def render_pdf(batch, root, email_id, output):
 
 
 def render_reviewed_pdf(html, output):
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
     from src.lexradar.pdf_export import write_html_pdf
 
     try:
@@ -1227,12 +1175,18 @@ def render_reviewed_pdf(html, output):
         write_html_pdf(html, output, proposal_print_style=False, stress_test=True)
     except RenderError:
         raise Blocked("chromium_render_unavailable") from None
+    try:
+        with output.open("rb") as stream:
+            if not any(page.extract_text().strip() for page in PdfReader(stream, strict=True).pages):
+                raise PdfReadError("Generated PDF has no readable text")
+    except PdfReadError:
+        raise Blocked("html_pdf_render_failed") from None
     return dict(status="REVIEWED", renderer="chromium", render_ok=True, blockers=[],
                 template_sha256=digest(APPROVED_TEMPLATE.read_bytes()),
                 html_sha256=digest(html.encode()), artifact_sha256=digest(output.read_bytes()))
 
 
-def render_prepared(state, email_id, batch, *, row=None):
+def render_prepared(state, email_id, *, row=None):
     if row is None:
         preview = read(state / ADMISSION_REPORT)
         matches = [row for row in preview.get("rows", ()) if row.get("email_id") == email_id and "materials" in row]
@@ -1243,13 +1197,18 @@ def render_prepared(state, email_id, batch, *, row=None):
     else:
         root = state
     materials = row["materials"]
-    html = reviewed_stress_html(root, materials, material_approvals(batch, state), datetime.now(UTC))
-    reviews = materials.get("legal_validation", {}).get("reviews", [])
+    if (row.get("dossier_status") != "matched"
+            or materials.get("complaint_basis") != INHERITED_COMPLAINT_VERSION):
+        raise Blocked("saved_dossier_unverified")
+    sent = datetime.fromisoformat(materials["variables"]["proposal_sent_date"]).date()
+    if (datetime.now(MOSCOW).date() - sent).days < 5:
+        raise Blocked("before_five_calendar_days")
+    html = inherited_complaint_html(root, materials)
     inputs_sha = render_inputs(materials)
     saved = read(state / RENDERED)
     previous = saved.get(email_id, {})
     if (previous.get("root") == str(root) and previous.get("inputs_sha256") == inputs_sha
-            and previous.get("reviews") == reviews
+            and previous.get("legal_validation", {}).get("status") == "INHERITED"
             and previous.get("legal_validation", {}).get("html_sha256") == digest(html.encode())):
         record = previous["stress_test_pdf"]
         artifact(root, record, "pdf")
@@ -1261,9 +1220,14 @@ def render_prepared(state, email_id, batch, *, row=None):
         result = render_reviewed_pdf(html, path)
         data = path.read_bytes()
     record = cache_material(state, root, email_id + "-" + digest(data) + ".pdf", data, "pdf")
-    saved[email_id] = dict(root=str(root), inputs_sha256=inputs_sha, reviews=reviews,
-                           stress_test_pdf=dict(record, version="1.2"),
-                           legal_validation=dict(result, reviews=reviews))
+    result.update(status="INHERITED", template_sha256=COMPLAINT_TEMPLATE_SHA256)
+    encoded = json.dumps(result, sort_keys=True).encode()
+    saved[email_id] = dict(
+        root=str(root), inputs_sha256=inputs_sha, legal_validation=result,
+        stress_test_pdf=dict(record, version=INHERITED_COMPLAINT_VERSION),
+        html=cache_material(state, root, result["html_sha256"] + ".html", html.encode(), "template"),
+        validation=cache_material(state, root, digest(encoded) + ".json", encoded, "template"),
+    )
     save(state / RENDERED, saved)
     return dict(status="RENDERED", output=str(root / record["path"]))
 
@@ -1613,11 +1577,7 @@ def create_staging_draft(state, origin, account_id, *, production_acceptance=Fal
 
 def technical_preview(state, email_id, *, crm_only=False):
     """Assemble a saved document for inspection, independently of legal admission."""
-    from control_results import read_file
-    from src.lexradar.auditors.evidence import verify_dossier
-
     preview, admission = saved_admission(state, crm_only=crm_only)
-    diagnostics = read(state / DOSSIER_REPORT)
     candidates = [row for row in preview["rows"] if row["email_id"] == email_id]
     packages = [row for row in admission["rows"] if row["email_id"] == email_id]
     if len(candidates) != 1 or len(packages) != 1:
@@ -1625,58 +1585,41 @@ def technical_preview(state, email_id, *, crm_only=False):
     row, package = candidates[0], packages[0]
     materials = package["materials"]
     variables, original = materials["variables"], materials["sent_proposal"]
-    diagnostic = diagnostics["rows"][email_id]
-    dossier, bundle = diagnostic["dossier"], diagnostic["bundle"]
-    if (diagnostic["status"] != "matched" or package.get("stage") != Queue.LEGAL_RED_TEAM
-            or diagnostic["original"] != original or original["email_id"] != email_id
-            or (materials.get("dossier") and materials["dossier"] != dossier)
+    dossier = materials["dossier"]
+    if (package.get("dossier_status") != "matched" or package.get("stage") != Queue.LEGAL_RED_TEAM
+            or materials.get("complaint_basis") != INHERITED_COMPLAINT_VERSION
+            or original["email_id"] != email_id
             or original["account_id"] != row["account_id"] or package["account_id"] != row["account_id"]
             or package["recipient"] != row["recipient"] or original["recipient_id"] != package["recipient_id"]
             or host(dossier["site_url"]) != host(variables["site_url"])):
         raise Blocked("saved_second_touch_identity_unconfirmed")
-    html, pdf = bundle["html"], bundle["pdf"]
-    if not pdf:
+    rendered = read(state / RENDERED).get(email_id, {})
+    if rendered.get("root") != str(state) or rendered.get("inputs_sha256") != render_inputs(materials):
         raise Blocked("stress_test_pdf_unavailable")
-    sources = json.loads(read_file(state, bundle["sources"], 100_000))
-    validation_bytes = read_file(state, bundle["validation"], 1_000_000)
-    validation = json.loads(validation_bytes)
+    html, pdf = rendered["html"], rendered["stress_test_pdf"]
+    validation = rendered["legal_validation"]
+    validation_record = rendered["validation"]
+    if (json.loads(artifact(state, validation_record, "template")) != validation
+            or validation["status"] != "INHERITED"
+            or validation["artifact_sha256"] != pdf["sha256"]
+            or validation["html_sha256"] != html["sha256"]
+            or artifact(state, html, "template") != inherited_complaint_html(state, materials).encode()):
+        raise Blocked("render_binding_unconfirmed")
     cover = APPROVED_COVER.read_bytes()
-    if (validation.get("client_release_allowed") is not False
-            or sources["dossier"] != dossier or sources["original_proposal_sha256"] != original["sha256"]
-            or sources["account_name"] != variables["organization_name"]
-            or sources["previous_sent_date"] != variables["proposal_sent_date"]
-            or digest(read_file(state, dossier["path"], 20_000_000)) != dossier["sha256"]
-            or digest(cover) != COVER_SHA256 or digest(APPROVED_TEMPLATE.read_bytes()) != APPROVED_SHA256
-            or sources["templates"][APPROVED_COVER.name] != COVER_SHA256
-            or sources["templates"][APPROVED_TEMPLATE.name] != APPROVED_SHA256
-            or digest(read_file(state, html["path"], MAX_ARTIFACT)) != html["sha256"]
-            or html["sha256"] != validation["html_sha256"]
-            or [item["sha256"] for item in validation["attachments"] if item["kind"] == "scenario"] != [pdf["sha256"]]):
-        raise Blocked("internal_sources_changed")
-    _, verified_sha = verify_dossier((state / dossier["path"]).parent, allow_site_freshness=True)
-    if verified_sha != dossier["sha256"]:
-        raise Blocked("internal_sources_changed")
-    artifact(state, original, "pdf")
+    if digest(cover) != COVER_SHA256:
+        raise Blocked("approved_second_touch_template_mismatch")
     artifact(state, pdf, "pdf")
     attachments = [dict(**pdf, role="stress_test_pdf", filename=Path(pdf["path"]).name)]
-    from datetime import date
-
-    previous = sources["planned_original_attachment"]
-    age = (datetime.now(MOSCOW).date() - date.fromisoformat(variables["proposal_sent_date"])).days
+    sent = datetime.fromisoformat(variables["proposal_sent_date"]).date()
+    age = (datetime.now(MOSCOW).date() - sent).days
     if age < 5:
         raise Blocked("before_five_calendar_days")
-    if bool(previous) != (age >= 15):
-        raise Blocked("second_touch_attachments_outdated")
-    if previous:
-        if (previous["path"] != original["path"] or previous["sha256"] != original["sha256"]
-                or [item["sha256"] for item in validation["attachments"]
-                    if item["kind"] == "sent_proposal"] != [original["sha256"]]):
-            raise Blocked("original_attachment_binding_unconfirmed")
+    if age >= 15:
         attachments.append(dict(path=original["path"], sha256=original["sha256"],
-                                role="sent_proposal", filename=previous["filename"]))
+                                role="sent_proposal", filename=package["original_filename"]))
     filenames = [item["filename"] for item in attachments]
     if (len(set(filenames)) != len(filenames) or any(
-            not name.lower().endswith(".pdf") or "/" in name or "\\" in name
+            not isinstance(name, str) or not name.lower().endswith(".pdf") or "/" in name or "\\" in name
             or any(ord(char) < 32 for char in name) for name in filenames)):
         raise Blocked("attachment_filename_unverified")
     subject, body = cover_letter(cover, variables["organization_name"], variables["site_url"], filenames,
@@ -1687,8 +1630,8 @@ def technical_preview(state, email_id, *, crm_only=False):
     result = dict(account_id=row["account_id"], email_id=email_id, recipient=row["recipient"],
                   attachments=attachments, subject=subject, body=body, key=package["key"], dossier=dossier,
                   organization=variables["organization_name"], original=original, html=html,
-                  legal_status=validation["status"], validation=bundle["validation"],
-                  validation_sha256=digest(validation_bytes),
+                  legal_status=validation["status"], validation=validation_record["path"],
+                  validation_sha256=validation_record["sha256"],
                   admission_status=row["status"], admission_reason=row["reason"], preparation_only=True)
     return {**result, "token": digest(json.dumps(result, sort_keys=True).encode())}
 
@@ -1761,6 +1704,8 @@ def approve_package(state, email_id, stage, *, materials_only=False, crm_only=Fa
                                                "materials", "attachments_sha256")},
                      ensure_ascii=False, indent=2))
     if materials_only:
+        if row["materials"].get("complaint_basis") == INHERITED_COMPLAINT_VERSION:
+            raise Blocked("second_touch_commercial_approval_required")
         from src.lexradar.contact_inbound import stamp
 
         role = input("Reviewed material role: ").strip()
@@ -1784,15 +1729,33 @@ def approve_package(state, email_id, stage, *, materials_only=False, crm_only=Fa
         return
     operator = getuser()
     source = input("Reference to operator review: ").strip()
-    if not operator or not source or input(
-            "Confirmed individual content, recipient, link to original proposal and attachment set? [yes]: "
+    automatic = crm_only and automatic_second_touch(row)
+    permission = recipient_source = None
+    if row["materials"].get("complaint_basis") == INHERITED_COMPLAINT_VERSION:
+        permission = input("Basis for this commercial contact: ").strip()
+        recipient_source = input("Evidence that the recipient address is current: ").strip()
+        if not permission or not recipient_source:
+            raise Blocked("stage_permission_unconfirmed")
+    if not operator or not source:
+        raise Blocked("operator_stop_facts_unconfirmed" if automatic else "individual_stage_review_unconfirmed")
+    if not automatic and input(
+            "Confirmed recipient, link to original proposal and attachment set? [yes]: "
     ).strip() != "yes":
         raise Blocked("individual_stage_review_unconfirmed")
     if input("Confirmed no open negotiations, contract, withdrawal, prohibition, hold, new address or duplicate organization/network/recipient? [yes]: ").strip() != "yes":
         raise Blocked("operator_stop_facts_unconfirmed")
     with (state / "second-touch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        store_individual_approval(state, row, operator, source)
+        if automatic:
+            store_second_touch_contact(state, row, operator, source, permission, recipient_source,
+                                       stops_checked=True)
+        else:
+            store_individual_approval(state, row, operator, source,
+                                      permission=permission, recipient_source=recipient_source)
+
+
+def material_decision_key(role, material, binding):
+    return digest(json.dumps([role, material["version"], material["sha256"], binding]).encode())
 
 
 def store_material_approval(state, role, material, binding, reviewer, now, expires):
@@ -1800,7 +1763,10 @@ def store_material_approval(state, role, material, binding, reviewer, now, expir
                   reviewer=reviewer, approved_at=now.isoformat(), valid_until=expires.isoformat())
     path = state / MATERIAL_APPROVALS
     saved = load_reconciliation_bundle(path, optional=True)
-    saved[digest(json.dumps([role, record["version"], record["sha256"], binding]).encode())] = record
+    key = material_decision_key(role, material, binding)
+    if saved.get(key, {}).get("rejection_reason"):
+        raise Blocked("pdf_version_rejected")
+    saved[key] = record
     save(path, saved)
 
 
@@ -1830,6 +1796,18 @@ def ui_admission_snapshot(state):
     return report, admission, timestamp(report.get("checked_at")), crm_only
 
 
+def store_second_touch_contact(state, row, operator, source, permission, recipient_source, *, stops_checked):
+    path = state / OPERATOR_APPROVALS
+    saved = load_reconciliation_bundle(path, optional=True)
+    saved.setdefault(row["email_id"], {})["contact_evidence"] = dict(
+        account_id=row["account_id"], recipient=row["recipient"], content_sha256=row["content_sha256"],
+        operator=operator, evidence_source=source, permission_evidence=permission,
+        recipient_evidence=recipient_source, checked_at=datetime.now(UTC).isoformat(),
+        original_proposal_sha256=row["materials"]["sent_proposal"]["sha256"],
+        other_stop_facts_checked=stops_checked)
+    save(path, saved)
+
+
 def ui_admission_package(state, email_id):
     report, admission, _, crm_only = ui_admission_snapshot(state)
     candidates = [row for row in report.get("rows", ()) if row.get("email_id") == email_id]
@@ -1843,6 +1821,91 @@ def ui_admission_package(state, email_id):
             or package.get("stage") != Queue.LEGAL_RED_TEAM):
         package = {}
     return report, candidate, package, crm_only
+
+
+def automatic_second_touch(package):
+    return (package.get("stage") == Queue.LEGAL_RED_TEAM
+            and package.get("materials", {}).get("complaint_basis") == INHERITED_COMPLAINT_VERSION)
+
+
+def second_touch_contact_evidence(package, approvals, now):
+    """Reuse current operator evidence for this recipient and original proposal."""
+    from control_sales_dry_run import MAX_AGE, fresh
+    from src.lexradar.contact_admission import individual_review
+    from src.lexradar.contact_inbound import stamp
+
+    stale = False
+    original = package["materials"]["sent_proposal"]
+    for field in ("contact_evidence", Queue.LEGAL_RED_TEAM.value):
+        record = approvals.get(field, {})
+        if not isinstance(record, dict) or any(
+                record.get(key) != package[key] for key in ("account_id", "recipient")):
+            continue
+        if not all(isinstance(record.get(key), str) and record[key].strip() for key in
+                   ("operator", "evidence_source", "permission_evidence", "recipient_evidence")):
+            continue
+        if field == "contact_evidence":
+            if "original_proposal_sha256" in record:
+                if record["original_proposal_sha256"] != original["sha256"]:
+                    continue
+            elif record.get("content_sha256") != package["content_sha256"]:
+                continue
+        elif not individual_review(record, Queue.LEGAL_RED_TEAM, package["account_id"],
+                                   package["email_id"], package["recipient"], record.get("content_sha256")):
+            continue
+        try:
+            checked = stamp(record["checked_at"])
+            expires = (checked + MAX_AGE if field == "contact_evidence"
+                       else stamp(record["valid_until"]))
+        except (KeyError, TypeError, ValueError):
+            stale = True
+            continue
+        if fresh(checked, expires, now):
+            return record, checked, min(expires, checked + MAX_AGE)
+        stale = True
+    raise Blocked("operator_contact_evidence_stale" if stale else "stage_permission_unconfirmed")
+
+
+def check_second_touch_materials(state, row, sent, approvals, rendered, now, *, attachment_date=None):
+    """Check the existing PDF and attachment set against their saved first-touch binding."""
+    materials = row["materials"]
+    original = materials["sent_proposal"]
+    dossier = materials["dossier"]
+    variables = materials["variables"]
+    if (row["dossier_status"] != "matched" or not ADDRESS.fullmatch(row["recipient"])
+            or not variables["organization_name"] or not host(variables["site_url"])
+            or host(dossier["site_url"]) != host(variables["site_url"])
+            or variables["proposal_sent_date"] != sent.astimezone(MOSCOW).date().isoformat()
+            or dossier["proposal_sha256"] != original["sha256"]
+            or any(dossier[key] != original[key] for key in
+                   ("email_id", "account_id", "document_id", "attachment_id"))):
+        raise Blocked("saved_second_touch_identity_unconfirmed")
+    if (rendered.get("root") != str(state) or rendered.get("inputs_sha256") != render_inputs(materials)
+            or rendered.get("stress_test_pdf") != materials.get("stress_test_pdf")
+            or rendered.get("legal_validation") != materials.get("legal_validation")):
+        raise Blocked("stress_test_pdf_unavailable")
+    date = attachment_date or now
+    if sent > now or calendar_age(sent, now) < 5:
+        raise Blocked("before_five_calendar_days")
+    ui_pdf_manifest(state, row, approvals, date)
+    filenames = [Path(materials["stress_test_pdf"]["path"]).name]
+    if calendar_age(sent, date) >= 15:
+        filenames.append(row["original_filename"])
+    if len(set(filenames)) != len(filenames) or any(
+            not isinstance(name, str) or not name.lower().endswith(".pdf") or "/" in name
+            or "\\" in name or any(ord(char) < 32 for char in name) for name in filenames):
+        raise Blocked("attachment_filename_unverified")
+
+
+def second_touch_technical_status(state, row, sent, approvals, rendered, now, *, attachment_date=None):
+    try:
+        check_second_touch_materials(state, row, sent, approvals, rendered, now,
+                                     attachment_date=attachment_date)
+    except Blocked as exc:
+        return dict(technical_ready=False, technical_reason=str(exc))
+    except (OSError, KeyError, TypeError, ValueError):
+        return dict(technical_ready=False, technical_reason="crm_or_material_details_unverified")
+    return dict(technical_ready=True)
 
 
 def ui_pdf_manifest(state, row, approvals, now):
@@ -1868,6 +1931,16 @@ def ui_pdf_manifest(state, row, approvals, now):
     )
     if {item["role"]: item["sha256"] for item in manifest} != row["attachments_sha256"]:
         raise Blocked("second_touch_attachments_outdated")
+
+
+def ui_pdf_candidate(state, row, approvals, now):
+    """Verify the PDF and complete manifest before offering a human decision."""
+    pdf = row["materials"]["stress_test_pdf"]
+    binding = review_binding(row["key"], row["materials"])
+    decision = load_reconciliation_bundle(state / MATERIAL_APPROVALS, optional=True).get(
+        material_decision_key("stress_test_pdf", pdf, binding), {})
+    ui_pdf_manifest(state, row, [item for item in approvals if item != decision], now)
+    return artifact(state, pdf, "pdf"), decision
 
 
 def ui_contact_review(state, report, candidate, crm_only, now):
@@ -1896,49 +1969,51 @@ def ui_contact_review(state, report, candidate, crm_only, now):
 
 
 def approve_from_ui(state, email_id, content_hash, operator, source, *, action,
-                    permission=None, recipient_source=None, expires=None):
+                    permission=None, recipient_source=None, pdf_hash=None, reason=None):
     import fcntl
 
     from control_mail_health import timestamp
     from control_sales_dry_run import MAX_AGE
-    from src.lexradar.contact_materials import approved_artifact
 
     with (state / "second-touch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         report, candidate, row, crm_only = ui_admission_package(state, email_id)
         now = datetime.now(UTC)
         checked = timestamp(report.get("checked_at"))
-        if (not checked or not now - MAX_AGE <= checked <= now or report.get("refresh_failed")):
-            raise Blocked("current_individual_preview_required")
+        fresh = checked and now - MAX_AGE <= checked <= now and not report.get("refresh_failed")
         if (row.get("content_sha256") != content_hash or row.get("dossier_status") != "matched"
+                or row.get("materials", {}).get("complaint_basis") != INHERITED_COMPLAINT_VERSION
                 or candidate.get("age_days", 0) < 5):
             raise Blocked("individual_package_changed")
         batch = load_reconciliation_bundle(state / OPERATOR_EVIDENCE, optional=True)
         materials = row["materials"]
         approvals = material_approvals(batch, state)
         if action == "render":
-            return render_prepared(state, email_id, batch, row=row)
-        if action == "legal":
-            pdf = materials.get("stress_test_pdf", {})
-            binding = review_binding(row["key"], materials)
-            if not operator or not expires or expires <= now or not pdf.get("version"):
+            return render_prepared(state, email_id, row=row)
+        if action == "reject":
+            if not operator or not reason:
                 raise Blocked("material_approval_unconfirmed")
-            if materials["legal_validation"].get("client_release_allowed") is False:
-                raise Blocked("legal_review_or_render_hold")
-            # Validate the existing admission contract before persisting the proposed approval.
-            proposed = dict(role="stress_test_pdf", version=pdf["version"], sha256=pdf["sha256"],
-                            binding=binding, reviewer=operator, approved_at=now.isoformat(),
-                            valid_until=expires.isoformat())
-            other = [item for item in approvals if (item.get("role"), item.get("version"),
-                     item.get("sha256"), item.get("binding")) != ("stress_test_pdf", pdf["version"],
-                     pdf["sha256"], binding)]
-            ui_pdf_manifest(state, row, [*other, proposed], now)
-            if any(item not in other for item in batch.get("approvals", [])):
-                approved_artifact(state, pdf, approvals, "stress_test_pdf", "pdf", now, binding)
-                return
-            return store_material_approval(state, "stress_test_pdf", pdf, binding, operator, now, expires)
-        if action != "contact" or not all((operator, source, permission, recipient_source)):
+            ui_pdf_candidate(state, row, approvals, now)
+            pdf = materials["stress_test_pdf"]
+            role = "stress_test_pdf"
+            if pdf["sha256"] != pdf_hash:
+                raise Blocked("individual_package_changed")
+            binding = review_binding(row["key"], materials)
+            path = state / MATERIAL_APPROVALS
+            decisions = load_reconciliation_bundle(path, optional=True)
+            key = material_decision_key(role, pdf, binding)
+            decisions[key] = dict(role=role, version=pdf["version"], sha256=pdf_hash, binding=binding,
+                                  reviewer=operator, rejected_at=now.isoformat(), rejection_reason=reason)
+            save(path, decisions)
+            return
+        if action not in {"contact", "contact_evidence"} or not all((operator, source, permission, recipient_source)):
             raise Blocked("contact_review_blocked")
+        if action == "contact_evidence" or (crm_only and automatic_second_touch(row)):
+            store_second_touch_contact(state, row, operator, source, permission, recipient_source,
+                                       stops_checked=action == "contact")
+            return
+        if not fresh:
+            raise Blocked("current_individual_preview_required")
         ui_contact_review(state, report, candidate, crm_only, now)
         ui_pdf_manifest(state, row, approvals, now)
         store_individual_approval(state, row, operator, source,
@@ -1978,8 +2053,7 @@ def main():
     action.add_argument("--scheduled-repeat-check", nargs=3, metavar=("ID", "SEND_AT", "MODIFIED_AT"),
                         help="internal read-only CRM check for EspoCRM Send Scheduled Emails")
     parser.add_argument("--allow-scheduled-repeat-claim", action="store_true")
-    parser.add_argument("--local-generator", metavar="MODULE:FUNCTION",
-                        help="local internal material generator with the legal_red_team.generate contract")
+
     parser.add_argument("--watch", action="store_true", help="repeat scheduling simulation every five minutes")
     action.add_argument("--crm-simulate", metavar="PREVIEW_TOKEN")
     action.add_argument("--reconcile-inbound", action="store_true")
@@ -1994,7 +2068,7 @@ def main():
     action.add_argument("--render-prepared", metavar="ORIGINAL_EMAIL_ID")
     action.add_argument("--diagnose-saved-dossiers", action="store_true")
     action.add_argument("--prepare-pilots", action="store_true",
-                        help="render internal artifacts for the three saved production pilots")
+                        help="render complaints from the original proposals for the three saved pilots")
     action.add_argument("--render", nargs=2, metavar=("ORIGINAL_EMAIL_ID", "OUTPUT_PDF"))
     action.add_argument("--transfer", metavar="PREVIEW_TOKEN")
     action.add_argument("--staging-draft", metavar="TEST_ACCOUNT_ID",
@@ -2013,8 +2087,7 @@ def main():
         parser.error("--allow-scheduled-repeat-claim requires --scheduled-repeat-check")
     if args.watch and not args.crm_schedule:
         parser.error("--watch requires --crm-schedule")
-    if args.local_generator and not args.prepare_pilots:
-        parser.error("--local-generator requires --prepare-pilots")
+
     if args.crm_approval and not (args.approve_individual or args.approve_material):
         parser.error("--crm-approval requires a material or individual approval action")
     if args.debug and not (args.reconcile_inbound or args.init_inbound):
@@ -2124,26 +2197,13 @@ def main():
                     print(json.dumps(dict(Counter(row["business_state"] for row in report["rows"]))))
             return
         if args.diagnose_saved_dossiers or args.prepare_pilots:
-            generator = None
-            if args.local_generator:
-                from importlib import import_module
-
-                module, separator, function = args.local_generator.partition(":")
-                if not separator or not module or not function:
-                    parser.error("--local-generator requires MODULE:FUNCTION")
-                try:
-                    generator = getattr(import_module(module), function)
-                except (ImportError, AttributeError):
-                    parser.error("local generator could not be loaded")
-                if not callable(generator):
-                    parser.error("local generator must be callable")
-            with (args.state_dir / "touch-dossier-diagnostics.lock").open("a") as lock:
+            with (args.state_dir / "second-touch.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 result = diagnose_saved_dossiers(args.state_dir, args.export_journal or JOURNALS,
-                                                generate_pilots=args.prepare_pilots, generator=generator)
+                                                generate_pilots=args.prepare_pilots)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             if args.prepare_pilots and (set(result["pilots"]) != PILOTS or any(
-                    not isinstance(bundle, dict) or not bundle["pdf"] for bundle in result["pilots"].values())):
+                    not bundle.endswith(".pdf") for bundle in result["pilots"].values())):
                 sys.exit(1)
             return
         if args.resolve_inbound is not None:
@@ -2187,7 +2247,7 @@ def main():
         if args.render_prepared:
             with (args.state_dir / "second-touch.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                result = render_prepared(args.state_dir, args.render_prepared, batch)
+                result = render_prepared(args.state_dir, args.render_prepared)
         elif args.render:
             result = render_pdf(batch, root, args.render[0], Path(args.render[1]))
         else:

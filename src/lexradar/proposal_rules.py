@@ -310,7 +310,7 @@ def inspect_form_signals(packet):
     return signals
 
 
-def evaluate_rules(packet):
+def evaluate_rules(packet, *, all_observations=False):
     """A positive feature or missing evidence never establishes a deficiency."""
     if packet is None:
         return []
@@ -341,6 +341,9 @@ def evaluate_rules(packet):
             rules[number] = dict(rule_id=number, confirmed=True, evidence=[proof])
             if number in {2, 3}:
                 rules[number].update(manual_review=True, legal_violation_established=False)
+
+        elif all_observations and proof not in rules[number]["evidence"]:
+            rules[number]["evidence"].append(proof)
 
     medical = any(
         re.search(r"\bклиник[а-яё]*|стоматолог|медицинск[а-яё]*\s+(?:центр|клиник|организац|услуг)|офтальмолог|центр.{0,30}зрени|больниц|поликлиник|медцентр",

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -51,8 +52,34 @@ class TaskEvidence(Model):
 
 class InboundEvidence(Model):
     id: str
-    kind: Literal["human_reply", "auto_reply", "dsn", "unknown"]
+    kind: Literal["human_reply", "refusal", "auto_reply", "dsn", "unknown"]
     binding_verified: StrictBool
+
+
+def bind_inbound(message, originals):
+    """Match normalized, reviewed metadata without searching by subject or domain.
+
+    The caller supplies links from authenticated reply headers or a reviewed DSN,
+    and the correspondent (original recipient for DSN). Coverage is independent.
+    """
+    refs = set(message["original_message_ids"])
+    matches = [item for item in originals if item["message_id"] in refs]
+    bound = (len(matches) == 1 and len(refs) == 1
+             and message["account_id"] == matches[0]["account_id"]
+             and bool(message["account_id"] and message["correspondent"])
+             and message["correspondent"].casefold() == matches[0]["recipient"].casefold())
+    kind = message["kind"] if bound else "unknown"
+    evidence = InboundEvidence(id=message["id"], kind=kind, binding_verified=bound)
+    if kind != "dsn":
+        return evidence, None
+    status = message.get("dsn_status")
+    if not isinstance(status, str) or not re.fullmatch(r"[45]\.[0-9]{1,3}\.[0-9]{1,3}", status):
+        return evidence, "unknown"
+    family = ".".join(status.split(".")[:2])
+    delivery = "temporary" if status.startswith("4.") else {
+        "5.1": "invalid", "5.7": "policy",
+    }.get(family, "permanent")
+    return evidence, delivery
 
 
 class Evidence(Model):
@@ -63,7 +90,7 @@ class Evidence(Model):
     recipient_email: str | None
     recipient_bound: StrictBool | None
     new_address_pending: StrictBool | None
-    delivery: Literal["no_known_dsn", "invalid", "temporary", "policy", "unknown"]
+    delivery: Literal["no_known_dsn", "invalid", "temporary", "permanent", "policy", "unknown"]
     dsn_bound: StrictBool | None
     checked_at: AwareDatetime
     valid_until: AwareDatetime
@@ -72,6 +99,8 @@ class Evidence(Model):
     emails: list[OriginalEmail]
     tasks: list[TaskEvidence]
     inbound: list[InboundEvidence]
+    inbound_checked_at: AwareDatetime | None = None
+    inbound_coverage_verified: StrictBool = False
     replied: StrictBool | None
     refused: StrictBool | None
     consent_withdrawn: StrictBool | None
@@ -83,6 +112,7 @@ class Evidence(Model):
     local_followup_blocked: StrictBool | None
     lawful_contact: StrictBool | None
     permission_evidence: str | None
+    permission_stages: list[Literal["legal_red_team", "final_offer"]] = Field(default_factory=list)
     materials_validated: StrictBool | None
     history_reconciled: StrictBool | None
     duplicate_organization: StrictBool | None
@@ -112,6 +142,8 @@ def facts(port: ReadOnlyPort, *, now: datetime, paused: bool = True) -> Facts:
             raise Blocked(name)
     if any(item.kind == "human_reply" and item.binding_verified for item in data.inbound):
         raise Blocked("replied")
+    if any(item.kind == "refusal" and item.binding_verified for item in data.inbound):
+        raise Blocked("refused")
     if any(item.kind == "unknown" or not item.binding_verified for item in data.inbound):
         raise Blocked("inbound_classification_unconfirmed")
     has_dsn = any(item.kind == "dsn" for item in data.inbound)
@@ -146,7 +178,7 @@ def facts(port: ReadOnlyPort, *, now: datetime, paused: bool = True) -> Facts:
     if (email.queue != Queue.PROPOSAL or email.account_id != data.organization_id
             or email.recipient_id != data.recipient_id or not email.journal_binding_verified
             or not email.original_verified or email.status != "Sent" or email.date_sent is None
-            or email.date_sent > now):
+            or email.send_at is not None or email.date_sent > now):
         raise Blocked("unconfirmed_original_sent_email")
     duplicates = (data.duplicate_organization, data.duplicate_network, data.duplicate_recipient)
     if any(value is None for value in duplicates):
@@ -294,11 +326,28 @@ def draft_export(crm, store, touch, marker, evidence, *, slot, documents=None, b
                 })
                 if document.get("accountsIds") != [touch[0]]:
                     raise Blocked("crm_document_binding_mismatch")
-                copies = crm.request("POST", "Document/action/getAttachmentList",
-                                     {"id": document["id"], "field": "attachments", "parentType": "Email"})["list"]
-                if len(copies) != 1 or copies[0]["sourceId"] != uploaded or copies[0]["id"] == uploaded:
+                copy_step = role + "_email_attachment"
+                steps = entry["steps"]
+                if copy_step in steps:
+                    copy_id = steps[copy_step].get("id")
+                    if not copy_id:
+                        raise Blocked("crm_attachment_copy_unconfirmed")
+                else:
+                    steps[copy_step] = {"pending": True}
+                    espo.save(crm.path, crm.state)
+                    copies = crm.request("POST", "Document/action/getAttachmentList",
+                                         {"id": document["id"], "field": "attachments",
+                                          "parentType": "Email"})["list"]
+                    if len(copies) != 1 or copies[0]["sourceId"] != uploaded or copies[0]["id"] == uploaded:
+                        raise Blocked("crm_attachment_binding_mismatch")
+                    copy_id = copies[0]["id"]
+                    if not isinstance(copy_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", copy_id):
+                        raise Blocked("crm_attachment_binding_mismatch")
+                    steps[copy_step] = {"id": copy_id}
+                    espo.save(crm.path, crm.state)
+                if hashlib.sha256(crm.file(copy_id)).hexdigest() != sha:
                     raise Blocked("crm_attachment_binding_mismatch")
-                ids.append(copies[0]["id"])
+                ids.append(copy_id)
             crm.request("PUT", "Email/" + eid, {"attachmentsIds": ids})
 
         def verified_draft():
@@ -313,10 +362,12 @@ def draft_export(crm, store, touch, marker, evidence, *, slot, documents=None, b
             return record
 
         if not verified_draft().get("sendAt"):
-            if journal["reason"] == "crm_scheduled":
-                raise Blocked("crm_schedule_changed")
+            current = store.touch(touch)
+            if current["reason"] in {"crm_scheduled", "crm_schedule_intent"}:
+                raise Blocked("crm_schedule_changed_or_unconfirmed")
             if slot <= now:
                 raise Blocked("crm_slot_expired")
+            store.record_touch(touch, status="PLAN", planned_at=slot.isoformat(), reason="crm_schedule_intent")
             crm.request("PUT", "Email/" + eid, {"sendAt": send_at})
         if verified_draft().get("sendAt") != send_at:
             raise Blocked("crm_schedule_unconfirmed")

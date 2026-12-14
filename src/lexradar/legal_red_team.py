@@ -239,20 +239,22 @@ def host(url):
     return parsed.hostname.lower().rstrip(".").removeprefix("www.")
 
 
-def episodes(packet, domain, excluded=None):
+def episodes(packet, domain, *, legacy=False, approved_findings=None):
     from .proposal_rules import evaluate_rules
 
     items = {item.id: item for item in packet.data.evidence}
     pages = {page.evidence_id: page for page in packet.data.pages}
     materials = {**pages, **{doc.evidence_id: doc for doc in packet.data.documents}}
     result = []
-    exhaustive = excluded is not None
-    for rule in evaluate_rules(packet, all_observations=exhaustive):
+    exhaustive = not legacy
+    rules = (evaluate_rules(packet, all_observations=exhaustive)
+             if approved_findings is None else approved_findings)
+    for rule in rules:
         if rule["rule_id"] in {1, 7}:
             for proof in rule["evidence"]:
                 check = proof.get("check") or proof.get("policy_check")
                 access_observation = check in {"not_found_on_checked_pages", "policy_access_link_not_found"}
-                if not proof.get("complete_readable_text") and not (excluded is not None and access_observation):
+                if not proof.get("complete_readable_text") and not (exhaustive and access_observation):
                     continue
                 material = materials[proof["evidence_id"]]
                 url = proof.get("source") or proof["url"]
@@ -268,6 +270,10 @@ def episodes(packet, domain, excluded=None):
                     fact_type=fact_type,
                     title=proof.get("label") or "Полнота сведений в опубликованной политике",
                     observation=proof.get("explanation") or proof["checked"],
+                    scope=[{field: proof[field] for field in (
+                        "evidence_id", "examined_sources", "policy_sources", "document_scope",
+                        "full_text_sha256", "examined_chars", "complete_readable_text",
+                    ) if field in proof}],
                     evidence=[dict(url=url,
                                    captured_at=items[material.evidence_id].captured_at.isoformat(),
                                    quote=quote["quote"], evidence_id=material.evidence_id,
@@ -328,7 +334,7 @@ def episodes(packet, domain, excluded=None):
             else:
                 continue
             if any(host(c["url"]) != domain
-                   or host(pages[c["evidence_id"]].requested_url) != domain for c in citations):
+                   or host(materials[c["evidence_id"]].requested_url) != domain for c in citations):
                 continue
             result.append(dict(
                 id=(f"{fact_type}-{len(result)}" if exhaustive else f"form-rule-{rule['rule_id']}"),
@@ -350,7 +356,7 @@ def episodes(packet, domain, excluded=None):
                 limits=limits, authority="Роскомнадзор, при подтверждении компетенции",
                 question=question,
             ))
-    if exhaustive:
+    if exhaustive and approved_findings is None:
         from .proposal_rules import inspect_form_signals
 
         cookie, analytics = [], []
@@ -419,6 +425,7 @@ def episodes(packet, domain, excluded=None):
                 limits="Досье не подтверждает фактическую обработку или передачу данных в браузере.",
                 question=question,
             ))
+    if exhaustive:
         policy_facts = {
             "operator": ("Недостаточная идентификация оператора", "сведения, позволяющие однозначно определить оператора"),
             "data": ("Не раскрыт перечень обрабатываемых данных", "перечень обрабатываемых персональных данных"),
@@ -440,6 +447,9 @@ def episodes(packet, domain, excluded=None):
             else:
                 proofs = merged[key]["evidence"]
                 proofs.extend(proof for proof in record["evidence"] if proof not in proofs)
+                if "scope" in record:
+                    merged[key]["scope"].extend(scope for scope in record["scope"]
+                                                if scope not in merged[key]["scope"])
         return list(merged.values())
     return result
 
@@ -522,6 +532,23 @@ def episode_digest(item):
                                     ensure_ascii=False).encode()).hexdigest()
 
 
+def evidence_days(item):
+    return {datetime.fromisoformat(proof["captured_at"]).astimezone(
+        ZoneInfo("Europe/Moscow")).date() for proof in item["evidence"]}
+
+
+def evidence_gaps(item):
+    proofs = item["evidence"]
+    gaps = []
+    if not proofs or any(not proof["pointer"] or not proof["artifacts"] for proof in proofs):
+        gaps.append("insufficient_saved_evidence")
+    if len(evidence_days(item)) > 1:
+        gaps.append("multiple_evidence_dates")
+    if item["fact_type"] in {"cookie", "cross-border"}:
+        gaps.append("actual_processing_not_observed")
+    return gaps
+
+
 def email(template, name, url, sent, previous):
     filenames = ["risk_scenario.pdf"]
     if previous:
@@ -559,7 +586,8 @@ def render(data, *, complaint=False):
                     lower += low
                     upper += high
                     has_fine_range = True
-        fine_total = f"{lower:,} – {upper:,} руб.".replace(",", "\u00a0") if has_fine_range else ""
+        fine_total = (f"{lower:,} – {upper:,} руб.".replace(",", "\u00a0")
+                      if has_fine_range and data.get("show_fine_total", True) else "")
         data = dict(data, requests_heading=REQUESTS_HEADING, requests=REQUESTS,
                     requests_closing=REQUESTS_CLOSING, notice=COMPLAINT_NOTICE, title=TITLE,
                     fine_total=fine_total)
@@ -594,7 +622,7 @@ def template_data(scenario, audit_date):
                            description=(f'[{proof["evidence_id"]}] ' if card or generated else "")
                            + (proof["quote"] or proof["pointer"]))
                       for proof in item["evidence"]],
-            reasoning=item["legal_assessment"], norm=norm,
+            reasoning=item.get("legal_assessment", ""), norm=norm,
             sanction=sanction, limits=item["limits"],
             request=f'Прошу {item["question"][0].lower()}{item["question"][1:]}',
         ))
@@ -623,7 +651,7 @@ def complaint_sanction_cards(item):
     return item["koap"]
 
 
-def complaint_data(scenario):
+def complaint_data(scenario, *, include_unpriced=False):
     def public_text(value):
         value = re.sub(r"https?://[^\s<>»]+|\bwww\.[^\s<>»]+", "страница сайта", value, flags=re.I)
         return re.sub(r"\b(?:page|doc(?:ument)?|form|row|evidence)-[\w-]+\b|"
@@ -632,8 +660,10 @@ def complaint_data(scenario):
 
     records, sanctions = [], []
     for item in scenario["episodes"]:
+        if not include_unpriced and item.get("review_reasons") != ["legal_qualification_unconfirmed"]:
+            continue
         cards = complaint_sanction_cards(item)
-        if not cards:
+        if not cards and not include_unpriced:
             continue
         number = len(records) + 1
         entries = []
@@ -645,7 +675,7 @@ def complaint_data(scenario):
                 "med" if size > 60_000 else "base" if size else "neutral")
             entries.append(dict(norm=norm, amount=amount, size=size, level=level,
                                 condition=card["conditions"].rstrip(".") + "."))
-        largest = max(entries, key=lambda entry: entry["size"])
+        largest = max(entries, key=lambda entry: entry["size"], default={"level": "neutral"})
         records.append(dict(
             number=number, title=public_text(item["title"]),
             reasoning=public_text(item["legal_assessment"]),
@@ -653,13 +683,13 @@ def complaint_data(scenario):
                   or ["Применимое правовое основание требует подтверждения."],
             sanctions=entries, level=largest["level"],
         ))
-        sanctions.append(dict(
-            number=number, episode=records[-1]["title"],
-            entries=entries,
-        ))
+        if entries:
+            sanctions.append(dict(number=number, episode=records[-1]["title"], entries=entries))
+    sanction_norms = [entry["norm"] for row in sanctions for entry in row["entries"]]
     return dict(organization_name=scenario["organization_name"], website=scenario["site_url"],
                 episodes=records, sanctions=sanctions,
-                sanction_count=sum(len(record["sanctions"]) for record in records))
+                sanction_count=len(sanction_norms),
+                show_fine_total=not include_unpriced or len(sanction_norms) == len(set(sanction_norms)))
 
 
 def render_markdown(scenario):
@@ -731,11 +761,18 @@ def generate(dossier, site, cover, registry_path, output, as_of, sent_record, *,
         and page.reading.provenance == "reproduced"
     ), domain) or domain
     excluded = {}
-    records = episodes(packet, domain, excluded)
+    records = episodes(packet, domain)
     audit_day = packet.data.started_at.astimezone(ZoneInfo("Europe/Moscow")).date()
+    by_day = {}
     for item in records:
-        item["audit_date"] = audit_day.isoformat()
+        days = evidence_days(item)
+        item["audit_date"] = (min(days) if len(days) == 1 else audit_day).isoformat()
         item["evidence_sha256"] = episode_digest(item)
+        item["review_reasons"] = evidence_gaps(item)
+        if not item["review_reasons"] and min(days) <= as_of:
+            by_day.setdefault(min(days), []).append(item)
+        elif any(day > as_of for day in days):
+            item["review_reasons"].append("evidence_date_in_future")
     registry, registry_hash = load_registry(registry_path)
     if hashlib.sha256(cover.read_bytes()).hexdigest() != COVER_SHA256:
         raise ValueError("Approved cover template changed")
@@ -758,7 +795,9 @@ def generate(dossier, site, cover, registry_path, output, as_of, sent_record, *,
         with open(lock_path, "a", opener=lambda path, flags: os.open(
                 path, flags | os.O_NOFOLLOW, 0o600)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            candidates = legal_rag.retrieve(records, as_of, protocol, rag_cache)
+            cache = {} if rag_cache is None else rag_cache
+            for day, day_records in sorted(by_day.items()):
+                candidates.extend(legal_rag.retrieve(day_records, day, protocol, cache))
     except (OSError, HTTPException, ValueError, TypeError, KeyError, IndexError, RecursionError) as exc:
         generation["reason"] = "rag_failed"
         protocol["error"] = str(exc) if isinstance(exc, legal_rag.RagError) else type(exc).__name__
@@ -777,6 +816,12 @@ def generate(dossier, site, cover, registry_path, output, as_of, sent_record, *,
         item.update(legal_assessment=complaint_reasoning(item, name),
                     norms=candidate.get("norms", []), koap=candidate.get("koap", []),
                     guidance=candidate.get("guidance", []))
+        if not item["review_reasons"]:
+            if not item["norms"] or item["id"] in protocol.get("norm_gaps", {}):
+                item["review_reasons"].append("norm_source_unconfirmed")
+            if not item["koap"] or item["id"] in protocol.get("sanction_gaps", {}):
+                item["review_reasons"].append("sanction_source_unconfirmed")
+        item["review_reasons"].append("legal_qualification_unconfirmed")
         protocol["selected"].append(dict(
             episode_id=item["id"], reasoning=item["legal_assessment"],
             evidence_ids=sorted({proof["evidence_id"] for proof in item["evidence"]}),
@@ -784,9 +829,19 @@ def generate(dossier, site, cover, registry_path, output, as_of, sent_record, *,
         ))
     if records:
         timings["validation"] = round(monotonic() - stage_started, 3)
-    elif not generation["reason"]:
+    if not by_day and not generation["reason"]:
         generation["reason"] = "no_supported_audit_episodes"
     protocol["generation"] = generation
+    protocol["legal_review"] = [
+        dict(episode_id=item["id"], observation_code=item["fact_type"],
+             evidence_sha256=item["evidence_sha256"], evidence_date=item["audit_date"]
+             if len(evidence_days(item)) == 1 else None,
+             scope=item.get("scope", []), reasons=item["review_reasons"],
+             question=item["question"],
+             norm_coordinates=legal_rag.REFERENCES[item["fact_type"]][0],
+             koap_parts=legal_rag.REFERENCES[item["fact_type"]][1])
+        for item in records
+    ]
     scenario = dict(schema_version="1.1", content_version="2.1", dossier_id="/".join(dossier.parts[-5:-1]) if dossier.parent.parent.name == "sites"
                     else dossier.parent.name,
                     manifest_sha256=packet.manifest_sha256, site_url=url,
@@ -796,7 +851,8 @@ def generate(dossier, site, cover, registry_path, output, as_of, sent_record, *,
                     episodes=records, simulation_date=as_of.isoformat())
     audit_date = audit_day.strftime("%d.%m.%Y")
     scenario["audit_date"] = audit_date
-    html = render(complaint_data(scenario), complaint=True)
+    preview = complaint_data(scenario)
+    html = render(preview, complaint=True)
     gaps = [dict(episode_id=item["id"], status="sanction_unconfirmed") for item in records
             if item["id"] in protocol.get("sanction_gaps", {})]
     warnings = protocol["warnings"]
@@ -812,10 +868,10 @@ def generate(dossier, site, cover, registry_path, output, as_of, sent_record, *,
         blockers.append("before_five_calendar_days")
     elif (as_of - sent).days >= 15 and previous is None:
         blockers.append("original_sent_proposal_unavailable")
-    ready = bool(records) and not generation["reason"]
+    ready = bool(preview["episodes"]) and not generation["reason"]
     validation = dict(status="HOLD", content_status="READY" if ready else "HOLD",
                       pdf_status="PENDING" if ready else "NOT_TESTED", send_status="HOLD",
-                      mockup_ready=False, supported_episodes=len(records),
+                      mockup_ready=False, supported_episodes=sum(map(len, by_day.values())),
                       generation=generation, warnings=warnings, rag_connected=protocol["health_ok"],
                       timings_seconds=timings,
                       program_validation="PASS" if ready else "HOLD" if records else "NOT_TESTED",
