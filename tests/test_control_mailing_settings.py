@@ -157,6 +157,10 @@ class MailingSettingsTest(unittest.TestCase):
                 self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'HOLD')
                 touch.set_repeat_enabled(self.directory, True)
                 self.assertEqual(touch.scheduled_repeat_decision(*args), 'HOLD')
+                self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'HOLD')
+                ready['rows'][0]['evidence_valid_until'] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+                self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'HOLD')
+                ready['rows'][0]['evidence_valid_until'] = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
                 self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'CLAIM')
                 self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'HOLD')
 

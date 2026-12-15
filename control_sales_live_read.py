@@ -215,7 +215,7 @@ def crm_inbound(api, state, emails):
     }
 
 
-def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, autonomous=False, mail=None, second_preview=False, guard=None, live_review=False, attestation=None, progress=None, crm_only=False, schedule=False, inbound_config=None, pending_draft=None):
+def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, autonomous=False, mail=None, second_preview=False, guard=None, live_review=False, attestation=None, progress=None, crm_only=False, schedule=False, inbound_config=None, pending_draft=None, selected=None):
     started = datetime.now(UTC)
     step("read collection", "Email")
     email_fields = "id,status,dateSent,sendAt,parentType,parentId,to,attachmentsIds"
@@ -410,8 +410,9 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
     internal_diagnostics = {}
     if initial_preview or live_review and guard:
         from control_dossiers import DossierIndex
-        from control_second_touch import DOSSIER_REPORT
+        from control_second_touch import DOSSIER_REPORT, OPERATOR_APPROVALS
 
+        operator_approvals = mail_health.read(state / OPERATOR_APPROVALS)
         dossier_index = DossierIndex(state)
         internal_diagnostics = mail_health.read(state / DOSSIER_REPORT).get("rows", {})
     def repeat_history(email):
@@ -445,14 +446,18 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
             raise Blocked("third_without_second_sent")
         return stage, history
 
+    if selected is not None and not (crm_only and initial_preview and selected):
+        raise Blocked("invalid_preview_selection")
     if initial_preview:
-        from control_second_touch import document_account_verified, prepare_admission
+        from control_second_touch import RENDERED, document_account_verified, prepare_admission
+
+        rendered_index = mail_health.read(state / RENDERED)
 
         candidates = {}
         for sent, eid, email in sent_rows:
             candidates.setdefault((email["parentId"], recipient(email)), (sent, eid, email))
         eligible = [(sent, eid, email) for sent, eid, email in candidates.values()
-                    if age_band(sent, now) != "under_5_calendar_days"]
+                    if age_band(sent, now) != "under_5_calendar_days" and (selected is None or eid in selected)]
         if progress:
             progress(0, len(eligible))
         documents = {}
@@ -479,7 +484,7 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
             try:
                 return prepare_admission(api, state, root, reviews.get(eid), bindings[eid],
                                          email, sent, recipient(email), None,
-                                         snapshots=(admission_accounts, documents),
+                                         snapshots=(admission_accounts, documents), rendered_index=rendered_index,
                                          verify_account=verify_account, get_file=get_file,
                                          dossier_index=dossier_index, internal_diagnostics=internal_diagnostics,
                                          stage=repeat_history(email)[0] if crm_only else None, crm_only=crm_only)
@@ -529,11 +534,13 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                             repeat_occupied[record["id"]] = dict(stage=stage, slot=record["sendAt"])
             except (Blocked, KeyError, TypeError, ValueError) as exc:
                 review_error = str(exc) if isinstance(exc, Blocked) else "repeat_transfer_history_unconfirmed"
+        if selected is not None and eid not in selected:
+            continue
         if live_review and not review_error and (second_preview and band != "under_5_calendar_days" or guard):
             from control_second_touch import prepare_admission
 
             try:
-                from control_second_touch import OPERATOR_APPROVALS, prepared_row
+                from control_second_touch import prepared_row
 
                 if initial_preview:
                     package = prepared[eid]
@@ -545,7 +552,7 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                                                 internal_diagnostics=internal_diagnostics, crm_only=crm_only)
                 technical.append(package)
                 automatic_review = crm_only and automatic_second_touch(package)
-                approvals = mail_health.read(state / OPERATOR_APPROVALS).get(eid, {})
+                approvals = operator_approvals.get(eid, {})
             except (Blocked, Hold, OSError, ValueError, TypeError, KeyError) as exc:
                 review_error = str(exc) if isinstance(exc, Blocked) else "crm_or_material_details_unverified"
                 technical.append(dict(email_id=eid, account_id=aid, recipient=address, reason=review_error))

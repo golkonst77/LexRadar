@@ -56,8 +56,9 @@ class CurrentOffersTest(unittest.TestCase):
                 cleanup(self.jobs)
 
     def test_ready_replaces_pair_and_ui_has_one_dated_offer(self):
-        old, base = self.saved('old')
-        new, new_base = self.saved('new', url='http://CLINIC.ru/')
+        with patch('control_enrichment.commercial_decision', return_value=('READY', 'accepted')):
+            old, base = self.saved('old')
+            new, new_base = self.saved('new', url='http://CLINIC.ru/')
         self.clean()
         self.assertEqual(current_offers(self.jobs)['clinic.ru']['job_id'], 'new')
         self.assertTrue((base / 'proposal.pdf').exists())
@@ -72,7 +73,8 @@ class CurrentOffersTest(unittest.TestCase):
         self.assertEqual(review['control_center']['job_id'], 'new')
         lead = dict(id='merged', name='Clinic', websites=['https://clinic.ru/'], phone='', email='')
         handler = object.__new__(MVPHandler)
-        handler.server = SimpleNamespace(jobs=self.jobs)
+        handler.server = SimpleNamespace(jobs=self.jobs, csrf_token='test')
+        handler.path = '/proposals?view=history'
         handler.index = lambda: {'leads': [lead, dict(lead, id='duplicate')]}
         data, _, counts = handler.workflow()
         self.assertEqual(len(data['offers']), 1)

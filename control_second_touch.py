@@ -320,7 +320,7 @@ def prepare_second_touch(state, email_id, *, crm_only=False):
 
 def prepare_admission(api, state, root, row, binding, email, sent, address, guard, *,
                       snapshots=None, verify_account=None, get_file=None, dossier_index=None,
-                      internal_diagnostics=None, stage=None, crm_only=False):
+                      internal_diagnostics=None, stage=None, crm_only=False, rendered_index=None):
     """Prepare a pinned package for review. Approval stays in a separate operator record."""
     from control_sales_dry_run import key_for
 
@@ -420,7 +420,7 @@ def prepare_admission(api, state, root, row, binding, email, sent, address, guar
             if role in roles and role != "industry_review_pdf":
                 hashes[role] = checked
     if stage == Queue.LEGAL_RED_TEAM and dossier_status == "matched":
-        rendered = read(state / RENDERED).get(eid, {})
+        rendered = (read(state / RENDERED) if rendered_index is None else rendered_index).get(eid, {})
         if (rendered.get("inputs_sha256") == render_inputs(material)
                 and rendered.get("root") == str(root)
                 and rendered.get("legal_validation", {}).get("status") == "INHERITED"):
@@ -453,6 +453,8 @@ def prepared_row(package, row, approvals, email, emails, tasks, result_fields, n
     automatic = history is not None and automatic_second_touch(package)
     if automatic:
         approval, approval_time, valid_until = second_touch_contact_evidence(package, approvals, now)
+        if approval.get("binding") and approval.get("stop_review"):
+            approval_time = datetime.fromisoformat(approval["stop_review"]["checked_at"])
     else:
         approval = approvals[package["stage"]]
         if (approval.get("account_id") != aid or approval.get("recipient") != package["recipient"]
@@ -544,11 +546,22 @@ def prepared_row(package, row, approvals, email, emails, tasks, result_fields, n
         facts.setdefault("dsn_bound", False)
     reviewed_business_facts = (approval.get("other_stop_facts_checked") is True
                                and now - MAX_AGE <= approval_time <= now)
+    stop_deadline = approval_time + MAX_AGE if reviewed_business_facts else now
     if current_history is not None and old_facts.get("checked_at") and old_facts.get("valid_until"):
         from control_followup import sent_time
 
         observed, expires = (sent_time(old_facts[field]) for field in ("checked_at", "valid_until"))
-        reviewed_business_facts |= now - MAX_AGE <= observed <= now <= expires
+        if now - MAX_AGE <= observed <= now <= expires:
+            if not automatic or not approval.get("binding") or all(
+                    type(old_facts.get(field)) is bool for field in (
+                        "consent_withdrawn", "negotiating", "contracted", "prohibited", "hold",
+                        "new_address_pending", "duplicate_network")):
+                reviewed_business_facts = True
+                stop_deadline = max(stop_deadline, min(expires, observed + MAX_AGE))
+    if automatic and approval.get("binding"):
+        if stop_deadline <= now:
+            raise Blocked("operator_stop_facts_stale")
+        facts["valid_until"] = min(facts["valid_until"], stop_deadline)
     for field in ("replied", "refused", "undeliverable", "local_followup_blocked", "consent_withdrawn",
                   "negotiating", "contracted", "prohibited", "hold", "new_address_pending",
                   "duplicate_organization", "duplicate_network", "duplicate_recipient"):
@@ -712,7 +725,7 @@ def cache_dated_coupon(package, sent_at, state, root):
 
 
 def reconcile(api, state, batch, root, journals, *, live=False, attestation=None, crm_only=False, schedule=False,
-              guard=None, inbound_config=None, pending_draft=None):
+              guard=None, inbound_config=None, pending_draft=None, selected=None):
     from control_sales_live_read import diagnose
 
     started, requests = monotonic(), getattr(api, "request_count", 0)
@@ -742,7 +755,7 @@ def reconcile(api, state, batch, root, journals, *, live=False, attestation=None
                               lambda *_: None, autonomous=True, second_preview=True,
                               mail=health, live_review=live, attestation=attestation,
                               progress=progress if live else None, crm_only=crm_only, schedule=schedule,
-                              guard=guard, inbound_config=inbound_config, pending_draft=pending_draft)
+                              guard=guard, inbound_config=inbound_config, pending_draft=pending_draft, selected=selected)
     finally:
         stats = progress(processed, total, final=True)
     if crm_only:
@@ -820,6 +833,12 @@ def scheduled_repeat_decision(api, state, evidence, journals, email_id, slot, mo
         if simulation:
             return "HOLD"
         history = read(path)
+        if decision == "CLAIM":
+            from control_mail_health import timestamp
+
+            deadline = timestamp(row.get("evidence_valid_until"))
+            if not deadline or datetime.now(UTC) >= deadline:
+                return "HOLD"
         if decision == "CLAIM" and stage == Queue.FINAL_OFFER:
             now = datetime.now(UTC)
             local = now.astimezone(MOSCOW)
@@ -1392,6 +1411,9 @@ def transfer(api, path, state, package, root, recheck):
             or any((draft.get("attachmentsNames") or {}).get(fid) != item["filename"]
                    or digest(api.file(fid)) != item["sha256"] for fid, item in by_id.items())):
         raise Blocked("crm_attachments_unconfirmed")
+    if entry.get("target", {}).get("manual_draft"):
+        entry["verified_draft_sha256"] = draft_hash(draft)
+        entry["verified_files"] = {fid: item["sha256"] for fid, item in by_id.items()}
     return email_id
 
 
@@ -1447,9 +1469,15 @@ def create_second_draft(state, email_id, token):
         report, row, key, entry = second_draft_status(state, email_id)
         origin = draft_target()
         if identifier := verified_draft_id(entry, origin):
-            draft = RepeatPreviewAPI(origin).get("Email", identifier)
+            reader = RepeatPreviewAPI(origin)
+            draft = reader.get("Email", identifier)
+            files = entry.get("verified_files", {})
             if (not repeat_draft_matches(entry, draft) or draft.get("parentId") != row["account_id"]
-                    or draft.get("sendAt") or draft.get("cc") or draft.get("bcc")):
+                    or draft.get("to") != row["recipient"] or entry["token"] != token
+                    or draft.get("sendAt") or draft.get("cc") or draft.get("bcc")
+                    or draft_hash(draft) != entry.get("verified_draft_sha256")
+                    or set(draft["attachmentsIds"]) != set(files)
+                    or any(digest(reader.file(fid)) != sha for fid, sha in files.items())):
                 raise Blocked("repeat_draft_state_changed")
             return identifier
         if "email" in entry.get("steps", {}):
@@ -1457,9 +1485,7 @@ def create_second_draft(state, email_id, token):
         if (row["status"] != "READY" or row.get("stage") != Queue.LEGAL_RED_TEAM
                 or row.get("token") != token or not report.get("primary_scope_verified")):
             raise Blocked("selected_package_changed_or_held")
-        expiry = timestamp(row.get("evidence_valid_until"))
-        if not expiry or expiry <= datetime.now(UTC):
-            raise Blocked("crm_preview_stale")
+        # A stale preview only identifies the selection. Both live checks below must pass.
         journals = tuple(p.resolve() for p in JOURNALS)
         target = {"url": origin, "journals": [str(p) for p in journals], "manual_draft": True}
         if entry and (entry.get("target") != target or entry.get("token") != token):
@@ -1470,7 +1496,7 @@ def create_second_draft(state, email_id, token):
         def recheck():
             batch = load_reconciliation_bundle(evidence, optional=True)
             current = reconcile(reader, state, batch, state, journals, live=True, crm_only=True,
-                                schedule=True, pending_draft=key)
+                                schedule=True, pending_draft=key, selected={email_id})
             if not current["primary_scope_verified"]:
                 raise Blocked("primary_scope_unverified")
             rows = [item for item in current["rows"] if item["email_id"] == email_id]
@@ -1482,6 +1508,9 @@ def create_second_draft(state, email_id, token):
             if (package["stage"] != Queue.LEGAL_RED_TEAM or package["key"] != key
                     or package["token"] != token or package.get("schedule_blocker")):
                 raise Blocked("selected_package_changed_or_held")
+            deadline = timestamp(package.get("evidence_valid_until"))
+            if not deadline or deadline <= datetime.now(UTC):
+                raise Blocked("crm_preview_stale")
             age = calendar_age(sent_time(package["original_sent_at"]), datetime.now(UTC))
             roles = ["stress_test_pdf"] + (["sent_proposal"] if age >= 15 else [])
             if age < 5 or [item["role"] for item in package["attachments"]] != roles:
@@ -1816,13 +1845,126 @@ def ui_admission_snapshot(state):
 def store_second_touch_contact(state, row, operator, source, permission, recipient_source, *, stops_checked):
     path = state / OPERATOR_APPROVALS
     saved = load_reconciliation_bundle(path, optional=True)
-    saved.setdefault(row["email_id"], {})["contact_evidence"] = dict(
+    saved.setdefault(row["email_id"], {})["contact_evidence"] = contact_record(
+        row, operator, source, permission, recipient_source, stops_checked)
+    save(path, saved)
+
+
+def contact_record(row, operator, source, permission, recipient_source, stops_checked):
+    return dict(
         account_id=row["account_id"], recipient=row["recipient"], content_sha256=row["content_sha256"],
         operator=operator, evidence_source=source, permission_evidence=permission,
         recipient_evidence=recipient_source, checked_at=datetime.now(UTC).isoformat(),
         original_proposal_sha256=row["materials"]["sent_proposal"]["sha256"],
         other_stop_facts_checked=stops_checked)
-    save(path, saved)
+
+
+def contact_binding(row):
+    fields = {k: row[k] for k in ("email_id", "stage", "account_id", "recipient", "recipient_id",
+                                  "content_sha256", "attachments_sha256")}
+    fields["proposal"] = row["materials"]["sent_proposal"]
+    return digest(json.dumps(fields, sort_keys=True).encode())
+
+
+def contact_candidates(report):
+    rows = report["rows"]
+    packages = report["technical_admission"]
+    counts = Counter(r["email_id"] for r in rows)
+    copies = Counter(p["email_id"] for p in packages)
+    indexed = {p["email_id"]: p for p in packages}
+    for row in rows:
+        eid = row["email_id"]
+        p = indexed.get(eid)
+        if (counts[eid] != 1 or copies[eid] != 1 or not automatic_second_touch(p)
+                or row.get("last_sent") != 1 or row.get("crm_status") != "Sent"
+                or row.get("age_days", 0) < 5 or p.get("dossier_status") != "matched"
+                or p["account_id"] != row["account_id"] or p["recipient"] != row["recipient"]):
+            continue
+        original = p["materials"]["sent_proposal"]
+        if all(original[k] == p[k] for k in ("account_id", "email_id", "recipient_id")):
+            yield eid, row, p
+
+
+def selected_contacts(state, selection, *, check=False, review=False, confirmed=False, stops=False,
+                      operator="", source="", permission="", recipient_source="", until=""):
+    import fcntl
+    from src.lexradar.contact_inbound import stamp
+
+    now = datetime.now(UTC)
+    if not selection or len(selection) != len(set(selection)) or check and review:
+        raise Blocked("invalid_selection")
+    if review and (not stops or not operator.strip() or len(operator) > 120):
+        raise Blocked("operator_stop_facts_unconfirmed")
+    if not check and not review and (not confirmed or not stops or len(operator) > 120 or not all(
+            0 < len(value.strip()) <= 500 for value in (operator, source, permission, recipient_source))
+            or until and stamp(until) <= now):
+        raise Blocked("contact_review_blocked")
+    with (state / "second-touch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        report = load_reconciliation_bundle(state / CRM_REPORT)
+        if report.get("root") != str(state):
+            raise Blocked("crm_preview_stale")
+        candidates = {eid: (r, p) for eid, r, p in contact_candidates(report)}
+        path = state / OPERATOR_APPROVALS
+        saved = load_reconciliation_bundle(path, optional=True)
+        results, targets, changed = {}, set(), False
+        batch_id = digest(json.dumps([now.isoformat(), selection]).encode())
+        for item in selection:
+            eid, _, version = item.partition(":")
+            if not ID.fullmatch(eid) or eid in results:
+                raise Blocked("invalid_selection")
+            results[eid] = "HOLD · комплект изменился"
+            if eid not in candidates:
+                continue
+            row, p = candidates[eid]
+            if version != contact_binding(p):
+                continue
+            if check:
+                targets.add(eid)
+            elif row.get("business_state") == "STOP":
+                results[eid] = "STOP · " + row["reason"]
+            elif review:
+                record = saved.get(eid, {}).get("contact_evidence", {})
+                if record.get("binding") != version:
+                    results[eid] = "HOLD · нет подходящей групповой записи"
+                    continue
+                try:
+                    second_touch_contact_evidence(p, {"contact_evidence": record}, now)
+                except Blocked:
+                    results[eid] = "HOLD · основание требует проверки"
+                    continue
+                if previous := record.get("stop_review"):
+                    record.setdefault("previous_stop_reviews", []).append(previous)
+                record["stop_review"] = dict(operator=operator, checked_at=now.isoformat(), batch_id=batch_id)
+                changed = True
+                results[eid] = "Стоп-факторы проверены оператором · требуется сверка CRM"
+            elif "contact_evidence" in saved.get(eid, {}) or p["stage"] in saved.get(eid, {}):
+                results[eid] = "Без изменений · запись уже есть"
+            else:
+                record = contact_record(p, operator, source, permission, recipient_source, True)
+                record.update(batch_id=batch_id, stage=p["stage"], binding=version, valid_until=until or None)
+                saved.setdefault(eid, {})["contact_evidence"] = record
+                changed = True
+                results[eid] = "Основание записано · требуется сверка"
+        if targets:
+            origin = os.environ.get("LEXRADAR_SCHEDULED_REPEAT_CRM_ORIGIN")
+            api = RepeatPreviewAPI(https_crm_url(origin) if origin else None)
+            current = reconcile(api, state, load_reconciliation_bundle(state / OPERATOR_EVIDENCE, optional=True),
+                                state, JOURNALS, live=True, crm_only=True, schedule=True, selected=targets)
+            latest = {eid: p for eid, _, p in contact_candidates(current)}
+            for row in current["rows"]:
+                eid = row["email_id"]
+                if row["business_state"] == "STOP":
+                    results[eid] = "STOP · " + row["reason"]
+                elif not current["primary_scope_verified"]:
+                    results[eid] = "HOLD · primary_scope_unverified · " + row["reason"]
+                elif eid in latest and contact_binding(latest[eid]) == contact_binding(candidates[eid][1]):
+                    results[eid] = ("READY" if row["status"] == "READY" and not row.get("schedule_blocker")
+                                    and sent_time(row["evidence_valid_until"]) > datetime.now(UTC)
+                                    else "HOLD · " + (row.get("schedule_blocker") or row["reason"]))
+        elif changed:
+            save(path, saved)
+        return results
 
 
 def ui_admission_package(state, email_id):
@@ -1872,6 +2014,17 @@ def second_touch_contact_evidence(package, approvals, now):
             continue
         try:
             checked = stamp(record["checked_at"])
+            if field == "contact_evidence" and "binding" in record:
+                if (record.get("stage") != Queue.LEGAL_RED_TEAM or not automatic_second_touch(package)
+                        or record["binding"] != contact_binding(package)):
+                    continue
+                expires = now + MAX_AGE
+                if record["valid_until"] is not None:
+                    expires = min(expires, stamp(record["valid_until"]))
+                if checked <= now < expires:
+                    return record, checked, expires
+                stale = True
+                continue
             expires = (checked + MAX_AGE if field == "contact_evidence"
                        else stamp(record["valid_until"]))
         except (KeyError, TypeError, ValueError):

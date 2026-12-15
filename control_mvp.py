@@ -1095,7 +1095,7 @@ form.addEventListener('submit', () => {
         path = urlsplit(self.path).path
         if (repeat_state and path.startswith(('/autonomous', '/second-touch'))
                 and (repeat_state != self.server.state_dir
-                     or path not in {'/second-touch/approve', '/second-touch/prepare', '/second-touch/simulate', '/second-touch/draft'})):
+                     or path not in {'/second-touch/group', '/second-touch/approve', '/second-touch/prepare', '/second-touch/simulate', '/second-touch/draft'})):
             self.respond_json(405, {'error': 'crm_repeat_preview_read_only'})
             return
         if self.path == '/internal/lexradar/scheduled-repeat':
@@ -1181,7 +1181,7 @@ form.addEventListener('submit', () => {
             return self.industry_review_post()
         if urlsplit(self.path).path == '/collect/import':
             return self.import_csv_page()
-        if urlsplit(self.path).path not in {'/crm/preview', '/followup/action', '/followup/tasks', '/followup/plan', '/holds/retry', '/mailing', '/mailing/repeat-control', '/analysis/repass', '/second-touch/approve', '/second-touch/prepare', '/second-touch/simulate', '/second-touch/draft', '/autonomous/recover-inbound', '/autonomous/recheck-inbound'}:
+        if urlsplit(self.path).path not in {'/crm/preview', '/followup/action', '/followup/tasks', '/followup/plan', '/holds/retry', '/mailing', '/mailing/repeat-control', '/analysis/repass', '/second-touch/group', '/second-touch/approve', '/second-touch/prepare', '/second-touch/simulate', '/second-touch/draft', '/autonomous/recover-inbound', '/autonomous/recheck-inbound'}:
             return super().do_POST()
         if not self.valid_local_request():
             self.reject_post(403, 'local_host_required', 'invalid_host')
@@ -1192,7 +1192,7 @@ form.addEventListener('submit', () => {
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            crm_form = urlsplit(self.path).path == '/crm/preview'
+            crm_form = urlsplit(self.path).path in {'/crm/preview', '/second-touch/group'}
             if (not 0 < length <= (4_000_000 if crm_form else 16384) or self.headers.get('Transfer-Encoding')
                     or len(self.headers.get_all('Content-Length', [])) != 1
                     or self.headers.get('Content-Type', '').split(';')[0] != 'application/x-www-form-urlencoded'):
@@ -1211,6 +1211,8 @@ form.addEventListener('submit', () => {
                 or (urlsplit(self.path).path in {'/followup/action', '/followup/tasks'} and values.get('confirm') != ['yes'])):
             self.reject_post(403, 'confirmation_required', 'csrf_or_confirmation_invalid')
             return
+        if urlsplit(self.path).path == '/second-touch/group':
+            return self.contact_batch_post(values)
         if urlsplit(self.path).path == '/mailing/repeat-control':
             from control_second_touch import set_repeat_enabled
 
@@ -2002,6 +2004,111 @@ form.addEventListener('submit', () => {
         until = timestamp(row.get('evidence_valid_until'))
         return until is not None and now <= until
 
+    def contact_batch_post(self, values):
+        from control_second_touch import Blocked, Hold, selected_contacts
+
+        fields = {'operator', 'source', 'permission', 'recipient_source', 'until'}
+        if (set(values) - fields - {'csrf', 'selected', 'confirm', 'stops', 'action'}
+                or any(len(v) != 1 for k, v in values.items() if k != 'selected')
+                or values.get('action') not in (['save'], ['check'], ['review'])):
+            return self.html('<p>Неверная форма</p>', 400)
+        try:
+            result = selected_contacts(
+                self.server.state_dir, values.get('selected', []), check=values['action'] == ['check'],
+                review=values['action'] == ['review'], confirmed=values.get('confirm') == ['yes'],
+                stops=values.get('stops') == ['yes'],
+                **{k: values.get(k, [''])[0].strip() for k in fields})
+        except BlockingIOError:
+            return self.html('<p>HOLD · Идёт сверка. Повторите после завершения.</p>', 409)
+        except (Blocked, Hold, ValueError, OSError, TypeError, KeyError, sqlite3.Error):
+            return self.html('<p>HOLD · Проверьте выбор, все поля, срок с часовым поясом и доступность CRM.</p>', 400)
+        rows = ''.join('<li>' + link('/mailing/repeats/candidate/' + eid, eid) + ' · ' + esc(status)
+                       + '</li>' for eid, status in result.items())
+        selection = ''.join(f'<input type="hidden" name="selected" value="{esc(item)}">'
+                            for item in values['selected'])
+        check = ('<form method="post" action="/second-touch/group">'
+                 + f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
+                 + selection + '<button name="action" value="check">Проверить допуск этой группы</button></form>')
+        return self.html(f'<h1>Второе касание · {len(result)}</h1>{check}<ul>{rows}</ul>'
+                         + link('/mailing/repeats#contacts', 'К выбору организаций'))
+
+    def contact_batch_form(self, report, now):
+        from control_mail_health import timestamp
+        from control_sales_dry_run import MAX_AGE
+        from control_second_touch import (Blocked, OPERATOR_APPROVALS, contact_binding, contact_candidates,
+                                          load_reconciliation_bundle, second_touch_contact_evidence)
+
+        state = self.server.state_dir
+        saved = load_reconciliation_bundle(state / OPERATOR_APPROVALS, optional=True)
+        items = []
+        missing = 0
+        for eid, row, package in contact_candidates(report):
+            try:
+                second_touch_contact_evidence(package, saved.get(eid, {}), now)
+                basis = 'Есть'
+                record = saved.get(eid, {}).get('contact_evidence', {})
+                if record.get('binding'):
+                    reviewed = timestamp(record.get('stop_review', record).get('checked_at'))
+                    if not reviewed or not now - MAX_AGE < reviewed <= now:
+                        basis += ' · обновить стоп-факторы'
+            except Blocked:
+                missing += 1
+                basis = 'Проверить запись' if saved.get(eid) else 'Нет записи'
+            proposal = package['materials']['sent_proposal']
+            columns = (row.get('organization') or '', row['account_id'], row['recipient'],
+                       row.get('original_sent_at') or '', eid, proposal['sha256'],
+                       'Готов' if row.get('technical_ready') else row.get('technical_reason') or 'Проверить',
+                       basis, row['business_state'] + ' · ' + row['reason'])
+            cells = ''.join('<td style="overflow-wrap:anywhere">' + esc(v) + '</td>' for v in columns)
+            items.append(f'<tr><td><input type="checkbox" name="selected" aria-label="{esc(eid)}" '
+                         f'value="{esc(eid)}:{contact_binding(package)}"></td>{cells}</tr>')
+        if not items:
+            return ''
+        return (f'<details id="contacts"><summary>Второе касание · {len(items)} комплектов · без действующей записи {missing}</summary>'
+                '<form method="post" action="/second-touch/group" id="contact-group">'
+                f'<input type="hidden" name="csrf" value="{esc(self.server.csrf_token)}">'
+                '<label>Фильтр <input type="search" id="contact-filter"></label>'
+                '<label><input type="checkbox" id="contact-all"> Выбрать все видимые</label>'
+                '<output aria-live="polite"></output><div style="overflow:auto;max-height:48vh">'
+                '<table><thead><tr><th></th><th>Организация</th><th>Account</th><th>Адрес</th>'
+                '<th>Первое Sent</th><th>Email ID</th><th>КП SHA-256</th><th>Комплект</th>'
+                '<th>Основание</th><th>Статус и причина</th></tr></thead><tbody>'
+                + ''.join(items) + '''</tbody></table></div>
+                <button name="action" value="check" formnovalidate>Проверить допуск выбранных</button>
+                <p>Проверка не сохраняет основания. Запись основания не снимает HOLD.</p>
+                <label>Оператор <input required name="operator" maxlength="120"></label>
+                <label>Основание <input required name="permission" maxlength="500"></label>
+                <label>Источник <input required name="source" maxlength="500"></label>
+                <label>Источник актуальности адресов <input required name="recipient_source" maxlength="500"></label>
+                <label>Действует до (необязательно, ISO 8601 с зоной) <input name="until" placeholder="2027-01-01T00:00:00+03:00"></label>
+                <label><input type="checkbox" required name="stops" value="yes">Проверил отсутствие переговоров,
+                договора, отзыва, запрета, паузы, нового адреса и дублей организации, сети и получателя у каждого.</label>
+                <button name="action" value="review" formnovalidate>Обновить только проверку стоп-факторов</button>
+                <label><input type="checkbox" required name="confirm" value="yes">Подтверждаю список и применимость
+                основания и источников к каждой выбранной организации только для второго касания.</label>
+                <button name="action" value="save">Записать основания</button></form>
+                <script>(() => {
+                  const f=document.getElementById('contact-group'), all=f.querySelector('#contact-all'),
+                        search=f.querySelector('#contact-filter'), boxes=[...f.querySelectorAll('[name=selected]')];
+                  function update() {
+                    const visible=boxes.filter(b=>!b.closest('tr').hidden), n=visible.filter(b=>b.checked).length;
+                    f.querySelector('output').textContent=' Выбрано '+n+' из '+visible.length;
+                    all.checked=n>0 && n===visible.length;
+                    all.indeterminate=n>0 && n<visible.length;
+                    f.elements.confirm.checked=f.elements.stops.checked=false;
+                  }
+                  search.oninput=()=>{ for(const b of boxes) {
+                    const r=b.closest('tr');
+                    r.hidden=!r.textContent.toLowerCase().includes(search.value.trim().toLowerCase());
+                    if(r.hidden) b.checked=false;
+                  } update(); };
+                  all.onchange=()=>{for(const b of boxes) b.checked=all.checked&&!b.closest('tr').hidden;update();};
+                  boxes.forEach(b=>b.onchange=update);
+                  f.onsubmit=e=>{if(!boxes.some(b=>b.checked) || (e.submitter.value==='save' &&
+                    !window.confirm('Записать основания для выбранных организаций: '+boxes.filter(b=>b.checked).length+'?'))) e.preventDefault();};
+                  update();
+                })()</script></details>''')
+
     def crm_repeat_page(self):
         from control_mail_health import read, timestamp
         from control_sales_dry_run import MAX_AGE
@@ -2060,10 +2167,24 @@ form.addEventListener('submit', () => {
         counts = ' · '.join(f'{stage} касание Sent {sum(row["last_sent"] >= touch for row in rows)}'
                             for touch, stage in enumerate(('Первое', 'Второе', 'Третье'), 1))
         assigned = sum(bool(row.get('crm_send_at')) for row in rows)
-        content += f'<p>{counts} · Назначено в CRM {assigned}</p>'
+        from control_second_touch import repeat_enabled
+
+        first = read(state_dir / 'mailing.json')
+        scheduled = sum(item.get('status') == 'SCHEDULED' for item in first.values())
+        admitted = sum(row['status'] == 'READY' and not row.get('schedule_blocker')
+                       and self.repeat_preview_current(row, now) for row in rows
+                       if not stale and report.get('primary_scope_verified'))
+        pause = 'разрешены оператором' if repeat_enabled(state_dir) else 'выключены оператором'
+        content += (f'<p>{counts} · Назначено первых по журналу {scheduled} · Назначено повторов в CRM {assigned}</p>'
+                    f'<p>Повторы {pause} · Допущено {admitted} · Без допуска {len(rows) - admitted}</p>')
         technical_ready = sum(row.get('technical_ready') is True for row in rows)
         if technical_ready:
             content += f'<p>Комплекты технически готовы · {technical_ready}</p>'
+        if not local_preview and not getattr(self.server, 'maintenance', False) and state_dir == self.server.state_dir:
+            try:
+                content += self.contact_batch_form(report, now)
+            except (OSError, ValueError, TypeError, KeyError):
+                content += '<p>HOLD · Не удалось прочитать основания или комплекты.</p>'
         mode = 'Симуляция' if schedule or local_preview else 'Только сверка'
         content += f'<p>{mode} · Последняя успешная сверка EspoCRM ' + esc(checked) + '</p>'
         if schedule and not stale:
@@ -2457,6 +2578,7 @@ form.addEventListener('submit', () => {
         from control_second_touch import (Blocked, draft_target, second_draft_status, verified_draft_id)
 
         reason = None
+        stale = False
         try:
             report, row, _, entry = second_draft_status(state, email_id)
             origin = draft_target()
@@ -2472,7 +2594,7 @@ form.addEventListener('submit', () => {
             elif row.get('schedule_blocker'):
                 reason = row['schedule_blocker']
             elif not (expiry := timestamp(row.get('evidence_valid_until'))) or expiry <= datetime.now(timezone.utc):
-                reason = 'crm_preview_stale'
+                stale = True
         except Blocked as exc:
             reason = str(exc)
         except (OSError, ValueError, TypeError, KeyError):
@@ -2482,9 +2604,11 @@ form.addEventListener('submit', () => {
                       else 'Требуется подтверждение стендовой приёмки.')
             return ('<p role="status">Передача в EspoCRM заблокирована · ' + esc(detail) + '</p>'
                     '<button disabled>Создать черновик в EspoCRM</button>')
-        files = ', '.join(link(f"/mailing/repeats/{row['token']}/{index}.pdf", item['filename'])
-                          for index, item in enumerate(row['attachments']))
-        return ('<details><summary>Письмо с допуском к передаче</summary>'
+        action = 'Повторить сверку и при допуске создать черновик в EspoCRM' if stale else 'Создать черновик в EspoCRM'
+        files = 'Снимок устарел. Перед передачей обязательна новая сверка.' if stale else ', '.join(
+            link(f"/mailing/repeats/{row['token']}/{index}.pdf", item['filename'])
+            for index, item in enumerate(row['attachments']))
+        return ('<details><summary>Выбранное письмо</summary>'
                 + '<p>' + esc(row['recipient']) + ' · ' + esc(row['subject']) + '</p>' + row['body']
                 + '<p>' + files + '</p></details>'
                 + '<form method="post" action="/second-touch/draft">'
@@ -2492,7 +2616,7 @@ form.addEventListener('submit', () => {
                 + f'<input type="hidden" name="email_id" value="{esc(email_id)}">'
                 + f'<input type="hidden" name="scope" value="{scope}">'
                 + f'<input type="hidden" name="preview" value="{esc(row["token"])}">'
-                + '<button>Создать черновик в EspoCRM</button></form>')
+                + f'<button>{action}</button></form>')
 
     def second_touch_technical(self, email_id, file=None, *, simulate=None, prepare=False, crm_only=False, admission=False):
         from control_mail_health import read
@@ -2777,7 +2901,10 @@ form.addEventListener('submit', () => {
             else:
                 confirmed = True
         if confirmed and (crm_only or approved):
-            content += '<p>Основание и актуальность получателя подтверждены до ' + esc(expires.isoformat()) + '.</p>'
+            if pending.get('binding'):
+                content += '<p>Основание записано · срок ' + esc(pending.get('valid_until') or 'не указан') + '.</p>'
+            else:
+                content += '<p>Основание и актуальность получателя подтверждены до ' + esc(expires.isoformat()) + '.</p>'
         elif package and pending.get('content_sha256') == package.get('content_sha256'):
             content += '<p>Подтверждения сохранены · ' + esc(pending['checked_at']) + '. Допуск ожидает проверки.</p>'
         else:

@@ -1,6 +1,7 @@
 """Integrity checks for the isolated campaign preview."""
 
 import hashlib
+from functools import lru_cache
 import html
 import json
 import re
@@ -315,11 +316,19 @@ def saved_complaint_references(root, dossier, original):
         return {}
 
 
+@lru_cache(maxsize=512)
+def _proposal_text(root, path, sha256):
+    """Cache only deterministic text extraction, never the material or admission decision."""
+    from io import BytesIO
+    from pypdf import PdfReader
+
+    raw = artifact(root, {"path": path, "sha256": sha256}, "pdf")
+    pdf = PdfReader(BytesIO(raw), strict=True)
+    return " ".join(" ".join(page.extract_text() for page in pdf.pages).split())
+
+
 def inherited_complaint_html(root, materials):
     """Use only the intersection of the sent proposal and confirmed first-audit findings."""
-    from io import BytesIO
-
-    from pypdf import PdfReader
     from pypdf.errors import PdfReadError
 
     from .auditors.evidence import load_packet
@@ -346,8 +355,8 @@ def inherited_complaint_html(root, materials):
                 or audit["packet_sha256"] != dossier["packet_sha256"]):
             raise Blocked("proposal_dossier_evidence_conflict")
         confirmed = {item["rule_id"]: item for item in audit["findings"] if item.get("confirmed") is True}
-        pdf = PdfReader(BytesIO(artifact(root, original, "pdf")), strict=True)
-        text = " ".join(" ".join(page.extract_text() for page in pdf.pages).split())
+        artifact(root, original, "pdf")  # Check the on-disk bytes even on cache hits.
+        text = _proposal_text(root, original["path"], original["sha256"])
     except (AttributeError, KeyError, TypeError, ValueError, PdfReadError):
         raise Blocked("original_proposal_findings_unavailable") from None
     _, start, rest = text.partition("ЧТО ВЫЯВЛЕНО")
