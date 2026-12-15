@@ -70,12 +70,12 @@
     {% for tariff in [
       ('Базовый тариф', '76mm', basic_original_price, basic_price, basic_savings),
       ('Расширенный тариф', '140mm', extended_original_price, extended_price, extended_savings)
-    ] %}
+    ] if tariff[2] %}
     <section class="tariff" style="left: {{ tariff[1] }}">
       <h2 class="line" style="--baseline: calc(5mm - .65pt)">{{ tariff[0] }}</h2>
-      <div class="line muted old-price" style="--baseline: calc(10mm - .65pt)">{{ tariff[2] | e }} ₽</div>
-      <div class="line price" style="--baseline: calc(17mm - .65pt)">{{ tariff[3] | e }} ₽</div>
-      <div class="line muted" style="--baseline: calc(22mm - .65pt)">Экономия {{ tariff[4] | e }} ₽</div>
+      <div class="line muted old-price" style="--baseline: calc(10mm - .65pt)">{{ tariff[2] | e }} руб.</div>
+      <div class="line price" style="--baseline: calc(17mm - .65pt)">{{ tariff[3] | e }} руб.</div>
+      <div class="line muted" style="--baseline: calc(22mm - .65pt)">Экономия {{ tariff[4] | e }} руб.</div>
     </section>
     {% endfor %}
 
@@ -86,7 +86,7 @@
     <hr class="rule" style="--y: 65mm">
 
     <h2 class="line left conditions-title" style="--baseline: 70mm">Условия использования</h2>
-    <p class="line left conditions" style="--baseline: 74.893mm">Скидка рассчитывается от стоимости работ, указанной в ранее направленном коммерческом предложении, и распространяется на оба тарифа. Для сохранения специальных условий достаточно согласовать заказ в пределах срока действия купона. Немедленная оплата не требуется. Купон действует семь календарных дней, не продлевается автоматически. Дополнительное суммирование с другими скидками допускается только по отдельному согласованию.</p>
+    <p class="line left conditions" style="--baseline: 74.893mm">Скидка распространяется на стоимость услуг, указанных в исходном КП. Для сохранения специальных условий достаточно согласовать заказ в пределах срока действия купона. Немедленная оплата не требуется. Купон действует семь календарных дней, не продлевается автоматически. Дополнительное суммирование с другими скидками допускается только по отдельному согласованию.</p>
     <hr class="rule" style="--y: 91mm">
     <div class="line left muted sender" style="--baseline: 96mm">{{ contact_name | e }} · Юрист | LexRadar</div>
     <div class="line right muted contacts" style="--baseline: 96mm">{{ contact_phone | e }} · {{ contact_email | e }}</div>

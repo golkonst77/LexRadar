@@ -23,7 +23,7 @@ from src.lexradar.contact_admission import INDIVIDUAL, MOSCOW, OWNER_POSITION, Q
 from src.lexradar.contact_materials import (
     COUPON_CONTRACT_TERMS, COUPON_TEMPLATE, COUPON_TEMPLATE_SHA256, MAX_ARTIFACT, Coupon,
     COMPLAINT_TEMPLATE_SHA256, INHERITED_COMPLAINT_VERSION, artifact, coupon_expiry,
-    inherited_complaint_html, material_bytes, published_med_review, review_binding, reviewed_stress_html,
+    inherited_complaint_html, material_bytes, published_industry_review, review_binding, reviewed_stress_html,
 )
 from src.lexradar.contact_reservation import Blocked
 from src.lexradar.espo_export import ADDRESS, API, API_URL, PUBLIC_API_URL, Exporter, Hold, SENDER, check_schema, save
@@ -406,13 +406,8 @@ def prepare_admission(api, state, root, row, binding, email, sent, address, guar
              ["industry_review_pdf", "checklist_pdf"] + ([] if dynamic_coupon else ["coupon_pdf"]))
     hashes = {}
     if stage == Queue.FINAL_OFFER:
-        try:
-            industry, _ = published_med_review((row or {}).get("industry"),
-                                                          state_dir=state if crm_only else None)
-        except Blocked:
-            pass
-        else:
-            hashes = {"industry_review_pdf": industry["sha256"]}
+        review, _ = published_industry_review(row or {}, state_dir=state if crm_only else None)
+        hashes["industry_review_pdf"] = review["sha256"]
     if attach:
         roles.append("sent_proposal")
     for role, record in material.items():
@@ -597,15 +592,17 @@ def complete_preview(api, row, root, decision, binding, email, evidence, organiz
     attachments = []
     for item in decision["attachments"]:
         if state is not None and item["role"] == "industry_review_pdf":
-            revision, pdf = published_med_review(row.get("industry"), state_dir=state)
-            if revision["id"] != item["revision"] or revision["sha256"] != item["sha256"]:
+            revision, pdf = published_industry_review(row, state_dir=state)
+            if (revision["id"] != item["revision"] or revision["sha256"] != item["sha256"]
+                    or revision["industry"] != item["industry"] or revision["version"] != item["version"]):
                 raise Blocked("industry_review_changed")
-            record = cache_material(state, root, "MED-" + revision["sha256"] + ".pdf", pdf, "pdf")
+            code = revision["industry"]
+            record = cache_material(state, root, code + "-" + revision["sha256"] + ".pdf", pdf, "pdf")
+            filename = code + "-v" + revision["version"] + ".pdf"
         else:
             record = materials[item["role"]]
             artifact(root, record, "pdf")
-        filename = ("MED-v" + item["version"] + ".pdf" if item["role"] == "industry_review_pdf" and state is not None
-                    else Path(record["path"]).name)
+            filename = Path(record["path"]).name
         attachments.append({**item, "path": record["path"], "filename": filename})
     if decision["attach_original"]:
         original = materials["sent_proposal"]
@@ -643,6 +640,7 @@ def complete_preview(api, row, root, decision, binding, email, evidence, organiz
             contact_name=materials["coupon_contact_name"], contact_phone=variables.get("contact_phone", ""),
             contact_email=variables.get("contact_email") or SENDER,
         )
+        validate_coupon_fields(package["coupon_recipient"], Coupon.model_validate(package["coupon"]))
         package["coupon_binding"] = digest(json.dumps(
             [package["coupon"], package["coupon_recipient"]], sort_keys=True, ensure_ascii=False,
         ).encode())
@@ -652,6 +650,23 @@ def complete_preview(api, row, root, decision, binding, email, evidence, organiz
     return {**package, "token": token}
 
 
+def coupon_price(value):
+    return f"{value:,.2f}".replace(",", " ").replace(".", ",")
+
+
+def validate_coupon_fields(recipient, coupon):
+    for field in ("organization", "website", "source_proposal", "contact_name", "contact_email", "contact_phone"):
+        value = recipient.get(field)
+        if (not isinstance(value, str) or value.strip().casefold() in {"", "none", "null", "тестовый получатель"}
+                or value.strip().lower().endswith((".invalid", "@example.com", "@example.org", "@example.net"))):
+            raise Blocked("coupon_recipient_unconfirmed")
+    if not ADDRESS.fullmatch(recipient["contact_email"]):
+        raise Blocked("coupon_recipient_unconfirmed")
+    if ((coupon.extended_original_price is None) != (coupon.extended_final_price is None)
+            or coupon.original_price in (100, 200) or coupon.extended_original_price in (100, 200)):
+        raise Blocked("coupon_terms_unconfirmed")
+
+
 def dated_coupon(package, sent_at, directory):
     from jinja2 import Environment, StrictUndefined
     from playwright.sync_api import Error as RenderError
@@ -659,21 +674,22 @@ def dated_coupon(package, sent_at, directory):
     from src.lexradar.pdf_export import write_html_pdf
 
     coupon = Coupon.model_validate(package["coupon"])
+    validate_coupon_fields(package["coupon_recipient"], coupon)
     template = COUPON_TEMPLATE.read_bytes()
     if digest(template) != COUPON_TEMPLATE_SHA256:
         raise Blocked("approved_coupon_template_mismatch")
 
-    def price(value):
-        return f"{value:,.2f}".rstrip("0").rstrip(".").replace(",", " ").replace(".", ",")
-
     valid_through = coupon_expiry(sent_at).strftime("%d.%m.%Y")
+    extended = coupon.extended_original_price
+    final = coupon.extended_final_price
     html = Environment(undefined=StrictUndefined, autoescape=True).from_string(template.decode()).render(
         **package["coupon_recipient"], discount_percent=15, code=coupon.code[:12].upper(),
         valid_through=valid_through,
-        basic_original_price=price(coupon.original_price), basic_price=price(coupon.final_price),
-        basic_savings=price(coupon.discount_amount), extended_original_price=price(coupon.extended_original_price),
-        extended_price=price(coupon.extended_final_price),
-        extended_savings=price(coupon.extended_original_price - coupon.extended_final_price),
+        basic_original_price=coupon_price(coupon.original_price), basic_price=coupon_price(coupon.final_price),
+        basic_savings=coupon_price(coupon.discount_amount),
+        extended_original_price=coupon_price(extended) if extended is not None else "",
+        extended_price=coupon_price(final) if final is not None else "",
+        extended_savings=coupon_price(extended - final) if extended is not None else "",
     )
     output = directory / "LexRadar-Coupon.pdf"
     try:
@@ -1731,7 +1747,8 @@ def approve_package(state, email_id, stage, *, materials_only=False, crm_only=Fa
     source = input("Reference to operator review: ").strip()
     automatic = crm_only and automatic_second_touch(row)
     permission = recipient_source = None
-    if row["materials"].get("complaint_basis") == INHERITED_COMPLAINT_VERSION:
+    if (row["materials"].get("complaint_basis") == INHERITED_COMPLAINT_VERSION
+            or crm_only and stage == Queue.FINAL_OFFER):
         permission = input("Basis for this commercial contact: ").strip()
         recipient_source = input("Evidence that the recipient address is current: ").strip()
         if not permission or not recipient_source:

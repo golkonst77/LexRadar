@@ -553,9 +553,8 @@ def classify_archive(api, archived, items, emails, cutoff=None):
         if cutoff is not None and not archived_before_checkpoint(row, cutoff):
             continue
         detail = api.get("Email", eid)
-        fields = ("status", "createdAt", "repliedId", "from", "parentId", "parentType", "isAutoReply")
-        if (any(detail.get(key) != row.get(key) for key in fields)
-                or cutoff is None and (detail.get("id") != eid or detail.get("messageId") != row.get("messageId"))):
+        fields = ("status", "createdAt", "messageId", "repliedId", "from", "parentId", "parentType", "isAutoReply")
+        if detail.get("id") != eid or any(detail.get(key) != row.get(key) for key in fields):
             raise Blocked("inbound_archive_changed_during_reconciliation")
         body = str(detail.get("bodyPlain") or detail.get("body") or "")
         plain = unescape(re.sub(r"<(?:br\b[^>]*|/p|/div)>", "\n", body, flags=re.I))
@@ -871,6 +870,22 @@ def reconcile(api, state, emails, *, attestation=None, debug=False, wait=False, 
                     for item in items)
                 if any(value for key, value in result["import_coverage"].items()
                        if key != "archived_without_inbox_match"):
+                    seen = {eid for item in items for eid in item["archived_ids"]}
+                    result["unmatched_archive_outside_checkpoint"] = [
+                        dict(email_id=eid, created_at=archived[eid].get("createdAt"))
+                        for eid in sorted(archived.keys() - seen)
+                        if not archived_before_checkpoint(archived[eid], cutoff)
+                    ]
+                    # A missing INBOX pair blocks coverage but must not hide a confirmed stop.
+                    outside = {entry["email_id"]: archived[entry["email_id"]]
+                               for entry in result["unmatched_archive_outside_checkpoint"]}
+                    for item in classify_archive(api, outside, (), emails):
+                        if event := stop_event(item):
+                            stops[(event["original_email_id"], event["recipient"], event["reason"])] = dict(
+                                event, crm_url=api.base_url)
+                            result["stop_events"] = other_stops + list(stops.values())
+                            result["permanent_stop_addresses"] = len({
+                                stop["recipient"] for stop in stops.values() if stop["reason"] == "dsn_permanent"})
                     raise Blocked("inbound_crm_email_coverage_mismatch")
             mail = mail if mail is not None else mail_health.live_observations(api)
             if any(mail_health.status(mail, protocol, datetime.now(UTC)) != "OK"

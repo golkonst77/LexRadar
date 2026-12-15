@@ -3,12 +3,12 @@
 Из корня проекта в окружении с установленными зависимостями LexRadar и Chromium:
 
 ```bash
-PYTHONPATH=src python3 scripts/render_industry_review.py industry-reviews/MED.json /home/golkonst/Industry_Review_MED_v1.0.pdf
+PYTHONPATH=src python3 scripts/render_industry_review.py industry-reviews/MED.json /home/golkonst/Industry_Review_MED_v1.3.pdf
 ```
 
 Скрипт использует Chromium Playwright или бинарник из `LEXRADAR_CHROMIUM_PATH`.
 Он создаёт новый локальный PDF в пределах двух страниц A4.
-Для BEAUTY, FITNESS, BUILD и REALTY добавьте по JSON-файлу по образцу MED.
+Для FIT, BEAUTY, BUILD и GENERAL добавьте по JSON-файлу по образцу MED.
 В `impact` указывайте фактическое последствие, в необязательном
 `statutory_penalty` — отдельно подтверждённую санкцию по закону.
 До юридического утверждения сохраняйте `HOLD`. После утверждения укажите
@@ -37,8 +37,13 @@ PYTHONPATH=src python3 scripts/render_industry_review.py industry-reviews/MED.js
 Предыдущие версии доступны для просмотра в архиве. MED 1.0 из этого каталога
 остаётся HOLD и автоматически не импортируется.
 
-Для новых третьих касаний в нормализованном снимке P0.7 укажите поле `industry`
-на уровне строки рядом с `facts`. Планировщик проверяет SHA-256 действующей
+Для третьего касания задайте `industry` рядом с `facts` в строке снимка P0.7.
+Поддерживаются MED (только v1.3), FIT, BEAUTY, BUILD и GENERAL. Для значений
+импорта fitness и construction используйте публикации FIT и BUILD соответственно. Без кода MED разрешён только
+при `segment: "Медицинские организации"` и `industry_verified: true`.
+Неизвестная отрасль даёт HOLD `industry_missing_or_unknown`, отсутствующий
+или повреждённый PDF — HOLD `industry_review_unavailable_<код>`.
+GENERAL выбирается только явно. Планировщик проверяет SHA-256 действующей
 редакции из локального состояния Control Center и фиксирует её версию, номер
 редакции и SHA-256 в списке вложений. Просрочка влияет только на предупреждения
 в панели. Отсутствие действующего PDF или нарушение его целостности блокирует

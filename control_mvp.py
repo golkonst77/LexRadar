@@ -16,7 +16,7 @@ from contextlib import closing
 from functools import lru_cache
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from collections import Counter
+from collections import Counter, defaultdict
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -774,6 +774,15 @@ class MVPHandler(ControlHandler):
         from src.lexradar import crm_prepare as crm
         retry, completed = {}, set()
         transferred, sent, accounts = set(), set(), set()
+        by_source = defaultdict(set)
+        by_domain = defaultdict(set)
+        for key, entry in prepared.items():
+            by_source[key.removesuffix(':draft')].add(key)
+            if isinstance(source_id := entry.get('source_id'), str):
+                by_source[source_id].add(key)
+            binding = entry.get('network') or entry.get('binding') or {}
+            if isinstance(binding, dict):
+                by_domain[domain(binding.get('website', ''))].add(key)
         for offer in data['offers']:
             lead = offer['lead']
             source = 'web-account-' + lead['id']
@@ -791,13 +800,10 @@ class MVPHandler(ControlHandler):
                 if (stage and network['status'] == 'REPRESENTATIVE' and network['email'] == bound_email
                         and entry.get('binding') == crm.binding_key(row, snapshot['materials'])):
                     retry[lead['id']] = stage
-            for key, entry in prepared.items():
-                binding = entry.get('network') or entry.get('binding') or {}
+            for key in by_source.get(source, set()) | by_domain.get(host, set()):
+                entry = prepared[key]
                 result = entry.get('result', {})
                 steps = entry.get('steps', {})
-                if (key.removesuffix(':draft') != source and entry.get('source_id') != source
-                        and (not isinstance(binding, dict) or domain(binding.get('website', '')) != host)):
-                    continue
                 aid = entry.get('account_id') or result.get('account_id') or steps.get('account', {}).get('id')
                 if aid:
                     accounts.add(aid)
@@ -1897,7 +1903,7 @@ form.addEventListener('submit', () => {
       setTimeout(refresh, 30000);
     }
   }
-  refresh();
+  setTimeout(refresh, 30000);
 })();
 </script>'''
         jobs = getattr(self.server, 'jobs', None)
@@ -1922,7 +1928,8 @@ form.addEventListener('submit', () => {
         schedule = read(state / SCHEDULE_REPORT)
         checked = timestamp(report.get('checked_at'))
         now = datetime.now(timezone.utc)
-        fresh = checked is not None and timedelta(0) <= now - checked <= MAX_AGE
+        fresh = (checked is not None and timedelta(0) <= now - checked <= MAX_AGE
+                 and not report.get('refresh_failed'))
         if schedule.get('checked_at') != report.get('checked_at'):
             schedule = {}
         plans = schedule.get('assignments', {})
@@ -1953,6 +1960,8 @@ form.addEventListener('submit', () => {
                     status = 'SCHEDULED'
                 elif eid in preparing or row['status'] == 'WAIT' or row['reason'] == 'before_five_calendar_days':
                     status = 'WAIT'
+                elif row['status'] == 'READY' and not self.repeat_preview_current(row, now):
+                    status = 'HOLD'
                 else:
                     status = row['status']
                 counts[last][status if status in {'WAIT', 'READY', 'SCHEDULED'} else 'HOLD'] += 1
@@ -1986,6 +1995,13 @@ form.addEventListener('submit', () => {
             content += '<p>Нет свежей сверки повторных касаний.</p>'
         return content + '<p>' + link('/mailing/repeats', 'Материалы и причины блокировок') + '</p></section>'
 
+    @staticmethod
+    def repeat_preview_current(row, now):
+        from control_mail_health import timestamp
+
+        until = timestamp(row.get('evidence_valid_until'))
+        return until is not None and now <= until
+
     def crm_repeat_page(self):
         from control_mail_health import read, timestamp
         from control_sales_dry_run import MAX_AGE
@@ -2002,7 +2018,8 @@ form.addEventListener('submit', () => {
         observed = timestamp(checked)
         if not observed:
             return self.html('<h1>Повторные касания</h1><p>Симуляция · HOLD · Сверка EspoCRM недоступна.</p>')
-        stale = not timedelta(0) <= datetime.now(timezone.utc) - observed <= MAX_AGE
+        now = datetime.now(timezone.utc)
+        stale = bool(report.get('refresh_failed')) or not timedelta(0) <= now - observed <= MAX_AGE
 
         groups = {'Ожидают срока': {}, 'Ожидают материалы': {}, 'Готовы ко второму': {}, 'Готовы к третьему': {},
                   'STOP': {}, 'HOLD': {}, 'Третье касание отправлено': {}}
@@ -2026,8 +2043,11 @@ form.addEventListener('submit', () => {
             elif row.get('schedule_blocker'):
                 group, reason = 'HOLD', row['schedule_blocker']
             elif row['status'] == 'READY':
-                group = 'Готовы ко второму' if row['stage'] == 'legal_red_team' else 'Готовы к третьему'
-                reason = 'crm_repeat_package_ready'
+                if self.repeat_preview_current(row, now):
+                    group = 'Готовы ко второму' if row['stage'] == 'legal_red_team' else 'Готовы к третьему'
+                    reason = 'crm_repeat_package_ready'
+                else:
+                    group, reason = 'HOLD', 'crm_preview_stale'
             else:
                 group = 'Ожидают срока'
             groups[group].setdefault(reason, []).append(row)
@@ -2099,13 +2119,22 @@ form.addEventListener('submit', () => {
                                      and diagnostic.get('bundle', {}).get('pdf'))
                         content += ' · ' + link('/mailing/repeats/candidate/' + eid,
                                                  'PDF готов' if ready_pdf else 'Подготовка второго касания')
-                    if row['status'] == 'READY' and not stale:
+                    if row.get('last_sent') == 2 and not stale:
+                        package = packages.get(row['email_id'], {})
+                        if package.get('stage') == 'final_offer' and package.get('missing_attachments'):
+                            names = {'industry_review_pdf': 'отраслевой обзор', 'checklist_pdf': 'чек-лист'}
+                            missing = ', '.join(names.get(role, role) for role in package['missing_attachments'])
+                            content += ' · Третье касание. Требуются материалы: ' + esc(missing)
+                    if group in {'Готовы ко второму', 'Готовы к третьему'}:
                         files = ', '.join(link(f"/mailing/repeats/{row['token']}/{index}.pdf", item['filename'])
                                           for index, item in enumerate(row['attachments']))
                         content += (f"<details><summary>Посмотреть письмо и вложения</summary>"
                                     f"<p>{esc(row['recipient'])}</p>"
                                     f"<p>{esc(row['subject'])}</p><pre>{esc(row['body'])}</pre>"
                                     f"<p>{files}</p>")
+                        if row.get('stage') == 'final_offer' and row.get('coupon'):
+                            content += ('<p>Именной купон v1.2 формируется при подготовке черновика. '
+                                        'Срок действия — семь календарных дней после отправки по МСК.</p>')
                         if not local_preview:
                             content += f"<code>{esc(row['token'])}</code>"
                         content += '</details>'
@@ -2131,9 +2160,11 @@ form.addEventListener('submit', () => {
         state = getattr(self.server, 'crm_repeat_state', None) or self.server.state_dir
         report = read(state / CRM_REPORT)
         checked = timestamp(report.get('checked_at'))
-        if (checked and timedelta(0) <= datetime.now(timezone.utc) - checked <= MAX_AGE
+        now = datetime.now(timezone.utc)
+        if (checked and timedelta(0) <= now - checked <= MAX_AGE and not report.get('refresh_failed')
                 and report.get('root') == str(state)):
-            matches = [row for row in report.get('rows', []) if row['status'] == 'READY' and row['token'] == token]
+            matches = [row for row in report.get('rows', []) if row['status'] == 'READY' and row['token'] == token
+                       and self.repeat_preview_current(row, now)]
             if len(matches) == 1 and int(index) < len(matches[0]['attachments']):
                 try:
                     data = artifact(state, matches[0]['attachments'][int(index)], 'pdf')
@@ -2368,7 +2399,8 @@ form.addEventListener('submit', () => {
             'repeat_email_exists': 'В CRM уже есть письмо для этого касания',
             'repeat_transfer_history_unconfirmed': 'Связь повторного письма с исходным КП не подтверждена',
             'lawful_contact_unconfirmed': 'Основание для контакта не подтверждено',
-            'stage_permission_unconfirmed': 'Основание для второго касания не подтверждено',
+            'stage_permission_unconfirmed': 'Основание для этого касания не подтверждено',
+            'checklist_version_unapproved': 'Для третьего касания нужен проверенный чек-лист v1.0',
             'legal_review_or_render_hold': 'Нет юридического допуска для PDF сценария',
             'pdf_version_rejected': 'Эта версия PDF отклонена юристом',
             'client_pdf_not_rendered': 'Проверенный клиентский PDF ещё не подготовлен',

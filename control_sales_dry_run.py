@@ -175,7 +175,7 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
                 raise Blocked("individual_stage_review_unconfirmed")
             if evidence.lawful_contact is False:
                 raise Blocked("lawful_contact_unconfirmed")
-            if queue == Queue.LEGAL_RED_TEAM:
+            if queue == Queue.LEGAL_RED_TEAM or repeat_preview:
                 permission = stage_review.get("permission_evidence")
                 recipient_source = stage_review.get("recipient_evidence")
                 reviewed_at = stage_review.get("checked_at")
@@ -186,7 +186,10 @@ def plan(row, batch, root, settings, used, store, now, *, synthetic=False, journ
                     evidence = evidence.model_copy(update={
                         "lawful_contact": True, "permission_evidence": permission,
                         "permission_stages": [queue.value],
+                        "valid_until": min(evidence.valid_until, sent_time(valid_until)),
                     })
+                elif queue == Queue.FINAL_OFFER:
+                    raise Blocked("stage_permission_unconfirmed")
             else:
                 evidence = evidence.model_copy(update={
                     "lawful_contact": True, "permission_evidence": stage_review["evidence_source"],

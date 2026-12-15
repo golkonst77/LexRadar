@@ -12,7 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from control_followup import sent_time
-from control_industry_reviews import STATE_DIR, Reviews, review_due
+from control_industry_reviews import REVIEW_CODES, STATE_DIR, Reviews, review_due
 from pydantic import AwareDatetime, Field, HttpUrl, model_validator
 
 from .contact_admission import MOSCOW, Queue
@@ -25,7 +25,7 @@ from .verifier.registry import assess_registry
 
 SHA = r"^[0-9a-f]{64}$"
 COUPON_TEMPLATE = Path(__file__).resolve().parents[2] / "approved-templates/Coupon_v1.2.html"
-COUPON_TEMPLATE_SHA256 = "18133a9b34e95763b277a2f3d17568d9b959cae592f72cd668a42066762c7997"
+COUPON_TEMPLATE_SHA256 = "e127ac49ab19b0731eaf503133b68ae5fdbd6d4b6841854f9e94d2194e9fc1d7"
 COUPON_CONTRACT_TERMS = "Для получения скидки достаточно заключить договор в срок действия купона. Оплата в этот срок не требуется."
 MAX_ARTIFACT = 10 * 1024 * 1024
 TOKEN = re.compile(r"\{\{\s*([a-z][a-z0-9_]*)\s*\}\}")
@@ -109,16 +109,27 @@ def coupon_expiry(sent_at):
     return sent_at.astimezone(MOSCOW) + timedelta(days=7) if sent_at is not None else None
 
 
-def published_med_review(industry, *, state_dir=None):
-    if industry != "MED":
-        raise Blocked("industry_review_not_approved_for_repeat_contact")
+def published_industry_review(row, *, state_dir=None):
+    industry = row.get("industry")
+    if isinstance(industry, str):
+        industry = industry.strip().upper()
+    verified = row.get("industry_verified")
+    if (industry in (None, "") and (verified is True or verified == "true")
+            and row.get("segment") == "Медицинские организации"):
+        industry = "MED"
+    if industry == "FITNESS":
+        industry = "FIT"
+    elif industry == "CONSTRUCTION":
+        industry = "BUILD"
+    if industry not in REVIEW_CODES:
+        raise Blocked("industry_missing_or_unknown")
     try:
         review, pdf = Reviews(state_dir or STATE_DIR).current(industry)
     except ValueError:
-        raise Blocked("med_industry_review_unavailable") from None
+        raise Blocked(f"industry_review_unavailable_{industry}") from None
     except (OSError, sqlite3.Error):
         raise Blocked("industry_review_storage_unavailable") from None
-    if review["version"] != "1.3":
+    if industry == "MED" and review["version"] != "1.3":
         raise Blocked("med_industry_review_version_unapproved")
     return review, pdf
 
@@ -542,8 +553,9 @@ def attachment_manifest(row, evidence, queue, attach_original, root, approvals, 
                 raise Blocked("checklist_evidence_unconfirmed")
         if autonomous and (
                 coupon.discount_amount != coupon.original_price * Decimal("0.15")
-                or coupon.extended_original_price is None
-                or coupon.extended_final_price != coupon.extended_original_price * Decimal("0.85")):
+                or (coupon.extended_original_price is None) != (coupon.extended_final_price is None)
+                or (coupon.extended_original_price is not None
+                    and coupon.extended_final_price != coupon.extended_original_price * Decimal("0.85"))):
             raise Blocked("coupon_discount_unconfirmed")
         if autonomous and coupon.activation_basis != "contract_signed":
             raise Blocked("coupon_contract_terms_unconfirmed")
@@ -552,6 +564,10 @@ def attachment_manifest(row, evidence, queue, attach_original, root, approvals, 
         if dynamic_coupon and (coupon.currency != "RUB" or coupon.activation_terms != COUPON_CONTRACT_TERMS
                                or not materials.get("coupon_contact_name", "").strip()):
             raise Blocked("coupon_contract_terms_unconfirmed")
+        if dynamic_coupon:
+            checklist = materials.get("checklist_pdf")
+            if not isinstance(checklist, dict) or checklist.get("version") != "1.0":
+                raise Blocked("checklist_version_unapproved")
         kinds = ["industry_review_pdf", "checklist_pdf"]
         if not dynamic_coupon:
             kinds.append("coupon_pdf")
@@ -559,7 +575,7 @@ def attachment_manifest(row, evidence, queue, attach_original, root, approvals, 
     manifest = []
     for role in kinds:
         if role == "industry_review_pdf" and not synthetic:
-            review, _ = published_med_review(row.get("industry"), state_dir=industry_state)
+            review, _ = published_industry_review(row, state_dir=industry_state)
             manifest.append({"role": role, "sha256": review["sha256"],
                              "version": review["version"], "revision": review["id"],
                              "industry": review["industry"],

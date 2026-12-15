@@ -9,7 +9,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 STATE_DIR = Path(__file__).resolve().parent / '.control-center-state'
-INDUSTRIES = ('MED', 'BEAUTY', 'FITNESS', 'BUILD', 'REALTY')
+REVIEW_CODES = ('MED', 'FIT', 'BEAUTY', 'BUILD', 'GENERAL')
+INDUSTRIES = REVIEW_CODES + ('FITNESS', 'REALTY')  # Keep older publications accessible.
 MAX_PDF = 10 * 1024 * 1024
 
 

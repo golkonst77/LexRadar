@@ -5,6 +5,7 @@
   <title>LexRadar — {{ title }}</title>
   <style>
     @page { size: A4; margin: 12mm 16mm; }
+    {% if industry == "MED" %}@page { margin-top: 9mm; margin-bottom: 9mm; }{% endif %}
     :root { --red: #a7252c; --muted: #536174; --rule: #cbd5e1; }
     body { margin: 0; color: #233044; font: 10.5pt/1.32 Arimo, "Liberation Sans", Arial, sans-serif; overflow-wrap: anywhere; }
     header { display: flex; justify-content: space-between; align-items: center; gap: 12pt; padding-bottom: 5pt; border-bottom: 1.5pt solid var(--red); }
@@ -32,7 +33,9 @@
     <p class="subtitle">{{ subtitle }}</p>
     <p class="small">Версия {{ version }} · Актуализация {{ updated }}</p>
     {% if legal_status == "APPROVED" %}
+    {% if industry != "MED" %}
     <p class="small">Юридически утверждено · {{ approved_by }} · {{ approved_on }}</p>
+    {% endif %}
     {% else %}
     <p class="notice"><strong>HOLD · Юридическое утверждение ожидается</strong><br>Внутренний экземпляр. Для внешней отправки требуется юридическое утверждение.</p>
     {% endif %}
@@ -62,6 +65,6 @@
       {% endfor %}
     </section>
   </main>
-  <footer class="small">LexRadar · {{ industry }} · v{{ version }} · {{ legal_status }}</footer>
+  <footer class="small">LexRadar · {{ industry }} · v{{ version }}{% if industry != "MED" or legal_status != "APPROVED" %} · {{ legal_status }}{% endif %}</footer>
 </body>
 </html>

@@ -154,6 +154,9 @@ class MailingSettingsTest(unittest.TestCase):
             ready = dict(rows=[dict(email_id='original', status='READY')], primary_scope_verified=True)
             with patch.object(touch, 'reconcile', return_value=ready):
                 self.assertEqual(touch.scheduled_repeat_decision(*args), 'HOLD')
+                self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'HOLD')
+                touch.set_repeat_enabled(self.directory, True)
+                self.assertEqual(touch.scheduled_repeat_decision(*args), 'HOLD')
                 self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'CLAIM')
                 self.assertEqual(touch.scheduled_repeat_decision(*args, enabled=True), 'HOLD')
 

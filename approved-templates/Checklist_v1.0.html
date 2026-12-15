@@ -67,6 +67,10 @@
       margin-top: 18pt;
       padding-top: 7pt;
     }
+    @media print {
+      body:has(.finding:nth-of-type(6)) .finding p + p { margin-top: 1pt; }
+      body:has(.finding:nth-of-type(6)) footer { margin-top: 8pt; }
+    }
   </style>
 </head>
 <body>
