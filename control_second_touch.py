@@ -1845,8 +1845,10 @@ def ui_admission_snapshot(state):
 def store_second_touch_contact(state, row, operator, source, permission, recipient_source, *, stops_checked):
     path = state / OPERATOR_APPROVALS
     saved = load_reconciliation_bundle(path, optional=True)
-    saved.setdefault(row["email_id"], {})["contact_evidence"] = contact_record(
-        row, operator, source, permission, recipient_source, stops_checked)
+    record = contact_record(row, operator, source, permission, recipient_source, stops_checked)
+    if stops_checked and automatic_second_touch(row):
+        record.update(stage=row["stage"], binding=contact_binding(row), valid_until=None)
+    saved.setdefault(row["email_id"], {})["contact_evidence"] = record
     save(path, saved)
 
 
@@ -2151,7 +2153,9 @@ def approve_from_ui(state, email_id, content_hash, operator, source, *, action,
         now = datetime.now(UTC)
         checked = timestamp(report.get("checked_at"))
         fresh = checked and now - MAX_AGE <= checked <= now and not report.get("refresh_failed")
-        if (row.get("content_sha256") != content_hash or row.get("dossier_status") != "matched"
+        version = (contact_binding(row) if action == "contact" and crm_only and automatic_second_touch(row)
+                   else row.get("content_sha256"))
+        if (version != content_hash or row.get("dossier_status") != "matched"
                 or row.get("materials", {}).get("complaint_basis") != INHERITED_COMPLAINT_VERSION
                 or candidate.get("age_days", 0) < 5):
             raise Blocked("individual_package_changed")

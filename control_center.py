@@ -599,7 +599,7 @@ class ControlHandler(Pages, BaseHTTPRequestHandler):
             end = page.find('</nav>', start)
             if start >= 0 and end >= 0:
                 path = urlsplit(self.path).path
-                section = next((route for route in ('/collect', '/analysis', '/proposals', '/crm')
+                section = next((route for route in ('/collect', '/analysis', '/proposals', '/crm', '/mailing')
                                 if path == route or path.startswith(route + '/')), None)
                 section = section or ('/' if path == '/' else '/service')
                 nav = page[start:end]

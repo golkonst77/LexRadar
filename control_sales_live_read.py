@@ -177,7 +177,7 @@ def reviewed_row(row, email, sent, emails, tasks, accounts, now, *, live_inbound
     return evidence
 
 
-def crm_inbound(api, state, emails):
+def crm_inbound(api, state, emails, review=None):
     from control_inbound import SNAPSHOT, classify_archive, stop_event
     from src.lexradar.espo_export import save
 
@@ -195,7 +195,10 @@ def crm_inbound(api, state, emails):
         if event.get("crm_url", origin) == api.base_url:
             events[event["account_id"], event["original_email_id"], event["recipient"], event["reason"]] = {
                 **event, "crm_url": api.base_url}
-    for item in classify_archive(api, archived, (), emails):
+    # The mailbox pass already read CRM-only details and recorded their stops.
+    classified = {item["id"] for item in (review or {}).get("archive_items", ())}
+    remaining = {eid: row for eid, row in archived.items() if eid not in classified}
+    for item in classify_archive(api, remaining, (), emails):
         if event := stop_event(item):
             events[event["account_id"], event["original_email_id"], event["recipient"], event["reason"]] = {
                 **event, "crm_url": api.base_url, "source": "crm_archive"}
@@ -215,6 +218,31 @@ def crm_inbound(api, state, emails):
     }
 
 
+def historical_recipients(state, bindings, missing):
+    """Recover identity only. A pre-reimport export never proves a send."""
+    path = state / "mailing-archive.json"
+    if not missing or not path.exists():
+        return {}
+    archive = json.loads(path.read_text())
+    matches = {}
+    for journal in JOURNALS[0].parent.glob("crm-prepare-before-reimport-*.json"):
+        for entry in json.loads(journal.read_text()).values():
+            steps = entry.get("steps", {})
+            eid = steps.get("email", {}).get("id")
+            if eid not in missing or eid not in archive:
+                continue
+            row = archive[eid]
+            address = str((entry.get("binding") or {}).get("email") or "").strip().casefold()
+            if (row.get("id") == eid and row.get("status") == "HOLD" and row.get("recipient_verified") is True
+                    and entry.get("account_id") == row.get("account_id") == bindings[eid]["account_id"]
+                    and row.get("document_id") and row["document_id"] == steps.get("document", {}).get("id")
+                    and ADDRESS.fullmatch(address)):
+                matches.setdefault(eid, set()).add(address)
+            else:
+                matches.setdefault(eid, set()).add(None)
+    return {eid: next(iter(values)) for eid, values in matches.items() if len(values) == 1 and None not in values}
+
+
 def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, autonomous=False, mail=None, second_preview=False, guard=None, live_review=False, attestation=None, progress=None, crm_only=False, schedule=False, inbound_config=None, pending_draft=None, selected=None):
     started = datetime.now(UTC)
     step("read collection", "Email")
@@ -225,12 +253,20 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
         email_fields += ",createdAt"
     emails = {email["id"]: email for email in read_rows(api, "Email", email_fields)}
     primary_scope_issues = Counter()
-    for eid in sorted(bindings.keys() - emails.keys()):
+    missing = bindings.keys() - emails.keys()
+    historical = historical_recipients(state, bindings, missing) if live_review else {}
+    held_accounts, held_addresses = set(), set()
+    for eid in sorted(missing):
         try:
             email = api.get("Email", eid)
         except Hold as exc:
             if isinstance(exc, APIError) and exc.temporary:
                 raise
+            if eid in historical and isinstance(exc, APIError) and str(exc).startswith("CRM HTTP 404:"):
+                held_accounts.add(bindings[eid]["account_id"])
+                held_addresses.add(historical[eid])
+                primary_scope_issues["historical_email_local_hold"] += 1
+                continue
             primary_scope_issues["exact_email_unavailable"] += 1
             continue
         if (email.get("parentType") != "Account" or email.get("parentId") != bindings[eid]["account_id"]
@@ -249,7 +285,7 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
         from control_second_touch import material_approvals
 
         review, inbound_summary = reconcile(api, state, emails, mail=mail, config=inbound_config, wait=True)
-        stop_events, crm_holds, archive_summary = crm_inbound(api, state, emails)
+        stop_events, crm_holds, archive_summary = crm_inbound(api, state, emails, review)
         inbound_summary.pop("stop_events", None)  # crm_inbound also reads the freshly saved stop facts.
         inbound_summary.update(archive_summary)
         if review:
@@ -388,7 +424,8 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
             continue
         sent_rows.append((sent, eid, email))
     counts["primary_sent"] = len(sent_rows)
-    counts["primary_unverified"] = sum(primary_scope_issues.values())
+    counts["primary_unverified"] = sum(value for key, value in primary_scope_issues.items()
+                                       if key != "historical_email_local_hold")
     if counts["primary_unverified"]:
         settings, slots = None, None
     org_counts = Counter(email["parentId"] for _, _, email in sent_rows)
@@ -716,6 +753,8 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                 if reason in {"refusal", "dsn_permanent", "human_reply"}:
                     operator_actions.append(dict(account_id=aid, email_id=eid, reason=reason,
                         disposition="operator_handoff" if reason == "human_reply" else "stop_mailing"))
+            elif aid in held_accounts or address in held_addresses:
+                reason = "historical_email_local_hold"
             elif org_counts[aid] > 1 or address_counts[address] > 1:
                 reason = "conflicting_batch_identity"
             elif inbound_reason:
@@ -903,7 +942,8 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                                                  disposition=action))
             if crm_only:
                 decision.update(technical_status)
-                decision["organization"] = organization.get("name")
+                decision["organization"] = admission_accounts.get(aid, {}).get("name")
+                decision["website"] = admission_accounts.get(aid, {}).get("website") or bindings[eid].get("site_url")
                 decision["last_sent"] = 1 + sum(record["status"] == "Sent" for record, _ in history)
                 decision["business_state"] = ("STOP" if decision.get("disposition") or reason in {
                     "call_interested", "account_opt_out", "refusal", "human_reply", "dsn_permanent"} else
@@ -912,8 +952,10 @@ def diagnose(api, bindings, warnings, state, batch, root, scratch, step, *, auto
                 latest_email = history[-1][0] if history else email
                 decision["crm_status"] = latest_email["status"]
                 decision["crm_send_at"] = latest_email.get("sendAt")
+                decision["original_sent_at"] = sent.isoformat()
+                if history and history[0][0]["status"] == "Sent":
+                    decision["second_sent_at"] = history[0][0].get("dateSent")
                 if schedule or guard:
-                    decision["original_sent_at"] = sent.isoformat()
                     cancel = decision["business_state"] == "STOP" or decision["reason"] in EXCLUDE
                     if cancel and history and latest_email["status"] == "Draft" and latest_email.get("sendAt"):
                         decision["cancel_preview"] = dict(email_id=latest_email["id"],

@@ -93,10 +93,10 @@ def coverage(review, watermark, emails, verified, now, *, require_attestation=Tr
             return since, reviewed
         archived = {eid: email for eid, email in emails.items() if email.get("status") == "Archived"}
         if live_scoped:
-            gaps = live_import_gaps(items, archived, verified, review.get("archive_checkpoint"),
-                                    review.get("archive_items", ()))
-            if any(value for key, value in gaps.items() if key != "archived_without_inbox_match"):
-                raise ValueError("inbound_crm_email_coverage_mismatch")
+            classified = {eid for item in items for eid in item["archived_ids"]}
+            classified.update(item["id"] for item in review.get("archive_items", ()))
+            if archived.keys() - classified:
+                raise ValueError("inbound_archive_not_reviewed")
             if require_attestation and any(
                     item["kind"] == "unknown" and not item["scope_accounts"]
                     for item in [*items, *review.get("archive_items", ())]):

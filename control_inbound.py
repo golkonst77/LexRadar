@@ -371,7 +371,7 @@ def parse_message(raw):
         return result
     if auto and auto[0].casefold() != "no":
         auto_kind = auto[0].split(";", 1)[0].strip().casefold()
-        if auto_kind == "auto-replied":
+        if auto_kind == "auto-replied" and not result["delivery_suspect"]:
             result["kind"] = "auto_reply"
         elif auto_kind == "auto-generated" and not result["delivery_suspect"]:
             result.update(kind="auto_reply", parsed_kind="automatic_notification",
@@ -498,16 +498,22 @@ def match(items, emails):
                      reason=("inbound_not_imported_or_duplicate" if not live else
                              "inbound_classification_unconfirmed"),
                      detail=detail)
-        if (item["kind"] != "unknown" and live.get("status") == "Archived" and sent and sent.get("parentType") == "Account"
+        imap_only = (not hits and import_status == "no_archived_email" and item.get("fingerprint")
+                     and set(item.get("scope_refs", ())).issubset(refs))
+        if (item["kind"] != "unknown" and (live or imap_only) and sent and sent.get("parentType") == "Account"
                 and sent.get("parentId") and address and str(sent.get("to") or "").strip().casefold() == address
                 and live.get("repliedId") in (None, "", sent["id"])
                 and (not live.get("parentId") or live.get("parentType") == "Account"
                      and live["parentId"] == sent["parentId"])
-                and (item["kind"] == "dsn" or str(live.get("from") or "").strip().casefold() == address)
-                and (item["kind"] not in {"human_reply", "refusal"} or live.get("isAutoReply") is False)
-                and (item["kind"] != "auto_reply" or live.get("isAutoReply") is True)):
+                and (imap_only or item["kind"] == "dsn" or str(live.get("from") or "").strip().casefold() == address)
+                and (imap_only or item["kind"] not in {"human_reply", "refusal"} or live.get("isAutoReply") is False)
+                and (imap_only or item["kind"] != "auto_reply" or live.get("isAutoReply") is True)):
             entry.update(kind=item["kind"], original_message_ids=refs, outbound_link="confirmed",
                          bound_account=sent["parentId"], bound_email=sent["id"])
+        elif (imap_only and item["kind"] == "auto_reply" and not item.get("delivery_suspect")
+              and sent.get("parentType") == "Account" and entry["scope_accounts"] == [sent.get("parentId")]):
+            # A notification from a different mailbox is not a verified client response.
+            entry.update(kind="service", bound_account=sent["parentId"], bound_email=sent["id"])
         result.append(entry)
     return result
 
@@ -517,7 +523,7 @@ def classify_unbound(item, initial):
             or not item.get("fingerprint") or not item.get("correspondent")
             or item.get("delivery_suspect") or item.get("refusal_suspect")):
         return
-    if item["outbound_link"] == "none_found" and item.get("parsed_kind") == "automatic_notification":
+    if item["outbound_link"] == "none_found" and item.get("source_kind") == "auto_reply":
         item["kind"] = "service"
     elif item["outbound_link"] == "none_found" and item.get("parsed_kind") == "bulk_or_list":
         item["kind"] = "unrelated"
@@ -608,6 +614,10 @@ def classify_archive(api, archived, items, emails, cutoff=None):
                         correspondent=address)
             if kind == "dsn":
                 item["dsn_status"] = statuses[0]
+        elif kind == "auto_reply" and not row.get("repliedId") and len({
+                original.get("parentId") for original in candidates + [row] if original.get("parentId")
+        }) <= 1:
+            item["kind"] = "service"
         elif (not candidates and not row.get("repliedId") and row.get("parentType") != "Account"
                 and (not delivery and not REFUSAL_HINT.search(first_line)
                      or cutoff is None and delivery and ADDRESS.fullmatch(address))):
@@ -773,8 +783,19 @@ def reconcile(api, state, emails, *, attestation=None, debug=False, wait=False, 
                     if inventory(connection) != (validity, uidnext, uids):
                         raise Blocked("imap_inventory_changed")
             # RFC 9051 §2.3.1.1 permits gaps between assigned UIDs.
+            # Keep unresolved risks across deletions. Confirmed stops already have a durable ledger.
+            prior = result["last_review"] or {}
+            reviewed = {str(item["uid"]): item for item in prior.get("items", ())
+                        if prior.get("uidvalidity") == validity and item.get("fingerprint")
+                        and item["fingerprint"] == stored.get(str(item["uid"]), {}).get("fingerprint")}
+            removed = stored.keys() - parsed.keys()
+            pending = dict(cache.get("pending", {}))
+            for key in removed & reviewed.keys():
+                old = reviewed[key]
+                if old["kind"] == "unknown":
+                    pending[f"imap:{validity}:{key}"] = old["scope_accounts"]
             lost = bool(previous.get("checkpoint") and not same_target or
-                         cache and (not unchanged or uidnext < cache["uidnext"] or stored.keys() - parsed.keys()
+                         cache and (not unchanged or uidnext < cache["uidnext"] or removed - reviewed.keys()
                                    or any(int(key) < cache["uidnext"] for key in parsed.keys() - stored.keys())
                                    or any(stored[key]["fingerprint"] != parsed[key].get("fingerprint")
                                           if stored[key].get("fingerprint")
@@ -783,7 +804,7 @@ def reconcile(api, state, emails, *, attestation=None, debug=False, wait=False, 
             broken_history = lost or cache.get("broken_history", False)
             checked = datetime.now(UTC)
             checkpoint = dict(version=CACHE_VERSION, uidvalidity=validity, uidnext=uidnext,
-                              items=parsed, broken_history=broken_history)
+                              items=parsed, broken_history=broken_history, pending=pending)
             result.update(target=target, checkpoint=checkpoint,
                           attestation=previous.get("attestation") if cache else None)
             if lost and not cache.get("broken_history"):
@@ -828,15 +849,33 @@ def reconcile(api, state, emails, *, attestation=None, debug=False, wait=False, 
                 )
             archived = {eid: row for eid, row in emails.items() if row.get("status") == "Archived"}
             cutoff = baseline["confirmed_at"] if baseline else None
-            archive_items = []
-            if cutoff:
-                with diagnostic(debug, "Classify historical CRM Email", api=api, failure=failure):
-                    for item in classify_archive(api, archived, items, emails, cutoff):
-                        archive_items.append(item)
-                        if event := stop_event(item):
-                            stops[(event["original_email_id"], event["recipient"], event["reason"])] = dict(
-                                event, crm_url=api.base_url)
-                            result["stop_events"] = other_stops + list(stops.values())
+            prior_safe = {old["id"]: old for old in [*reviewed.values(), *prior.get("archive_items", ())]
+                          if same_target and old.get("id") and old.get("message_id")
+                          and old["kind"] in {"unrelated", "service", "auto_reply"}}
+            for eid in archived:
+                pending.pop(eid, None)
+            for old in prior.get("archive_items", ()):
+                if same_target and old["kind"] == "unknown" and old["id"] not in archived:
+                    pending[old["id"]] = old["scope_accounts"]
+            archive_items = [dict(id=key, kind="unknown", scope_accounts=scope)
+                             for key, scope in pending.items() if key not in archived]
+            with diagnostic(debug, "Classify unmatched CRM Email", api=api, failure=failure):
+                for item in classify_archive(api, archived, items, emails):
+                    old = prior_safe.get(item["id"])
+                    row = archived[item["id"]]
+                    if (old and old["message_id"] == row.get("messageId")
+                            and item.get("reason") == "inbound_no_client_match"):
+                        item.update(kind=old["kind"], message_id=old["message_id"])
+                    # Only the confirmed historical window can exempt an unmatched human letter.
+                    if (item["kind"] == "historical" and not archived_before_checkpoint(row, cutoff)
+                            and (row.get("isAutoReply") is not True
+                                 or item.get("reason") == "inbound_dsn_details_unconfirmed")):
+                        item["kind"] = "unknown"
+                    archive_items.append(item)
+                    if event := stop_event(item):
+                        stops[(event["original_email_id"], event["recipient"], event["reason"])] = dict(
+                            event, crm_url=api.base_url)
+                        result["stop_events"] = other_stops + list(stops.values())
             result["archive_counts"] = dict(Counter(
                 ("dsn_permanent" if item["dsn_status"].startswith("5.") else "dsn_temporary")
                 if item["kind"] == "dsn" else item["kind"] for item in archive_items
@@ -868,25 +907,6 @@ def reconcile(api, state, emails, *, attestation=None, debug=False, wait=False, 
                         item["has_possible_account_link"] or item["has_explicit_crm_link"]
                         or import_baseline is not None and item["uid"] >= import_baseline["uidnext"])
                     for item in items)
-                if any(value for key, value in result["import_coverage"].items()
-                       if key != "archived_without_inbox_match"):
-                    seen = {eid for item in items for eid in item["archived_ids"]}
-                    result["unmatched_archive_outside_checkpoint"] = [
-                        dict(email_id=eid, created_at=archived[eid].get("createdAt"))
-                        for eid in sorted(archived.keys() - seen)
-                        if not archived_before_checkpoint(archived[eid], cutoff)
-                    ]
-                    # A missing INBOX pair blocks coverage but must not hide a confirmed stop.
-                    outside = {entry["email_id"]: archived[entry["email_id"]]
-                               for entry in result["unmatched_archive_outside_checkpoint"]}
-                    for item in classify_archive(api, outside, (), emails):
-                        if event := stop_event(item):
-                            stops[(event["original_email_id"], event["recipient"], event["reason"])] = dict(
-                                event, crm_url=api.base_url)
-                            result["stop_events"] = other_stops + list(stops.values())
-                            result["permanent_stop_addresses"] = len({
-                                stop["recipient"] for stop in stops.values() if stop["reason"] == "dsn_permanent"})
-                    raise Blocked("inbound_crm_email_coverage_mismatch")
             mail = mail if mail is not None else mail_health.live_observations(api)
             if any(mail_health.status(mail, protocol, datetime.now(UTC)) != "OK"
                    for protocol in ("imap", "smtp")):
